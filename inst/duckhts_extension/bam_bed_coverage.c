@@ -23,7 +23,7 @@ DUCKDB_EXTENSION_EXTERN
 #include <htslib/sam.h>
 
 #include "include/bed_line.h"
-#include "include/hts_io_tuning.h"
+#include "include/hts_file_access.h"
 
 #define DUCKHTS_BEDCOV_DEFAULT_EXCLUDE_FLAGS 1796
 #define DUCKHTS_BEDCOV_DEFAULT_MAX_DEPTH 1000000
@@ -94,10 +94,10 @@ typedef struct {
 
 typedef struct {
     char *path;
+    duckhts_file_access_t *access;
     char *bed_path;
     char *reference;
     char *index_path;
-    char *bed_index_path;
     int64_t mapq;
     int64_t min_baseq;
     int64_t min_read_len;
@@ -106,9 +106,7 @@ typedef struct {
     int64_t min_depth;
     int64_t max_depth;
     int64_t decompression_threads;
-    int fragment_mode;
     int strand_outputs;
-    int64_t processing_threads;
 
     bedcov_region_t *regions;
     size_t n_regions;
@@ -266,10 +264,10 @@ static void destroy_bam_bed_cov_bind(void *data) {
     size_t i;
     if (!bind) return;
     if (bind->path) duckdb_free(bind->path);
+    duckhts_file_access_destroy(bind->access);
     if (bind->bed_path) duckdb_free(bind->bed_path);
     if (bind->reference) duckdb_free(bind->reference);
     if (bind->index_path) duckdb_free(bind->index_path);
-    if (bind->bed_index_path) duckdb_free(bind->bed_index_path);
     if (bind->regions) {
         for (i = 0; i < bind->n_regions; i++) {
             if (bind->regions[i].chrom) duckdb_free(bind->regions[i].chrom);
@@ -281,7 +279,8 @@ static void destroy_bam_bed_cov_bind(void *data) {
     duckdb_free(bind);
 }
 
-static int load_bed_regions(const char *path, bedcov_region_t **out_regions, size_t *out_count,
+static int load_bed_regions(const duckhts_file_access_t *access, const char *path,
+                            bedcov_region_t **out_regions, size_t *out_count,
                             char *err, size_t errlen) {
     htsFile *fp = NULL;
     kstring_t line = {0, 0, NULL};
@@ -291,9 +290,10 @@ static int load_bed_regions(const char *path, bedcov_region_t **out_regions, siz
     bedcov_region_t *regions = NULL;
 
     if (!path || !out_regions || !out_count) return -1;
-    fp = hts_open(path, "r");
+    fp = duckhts_file_access_open(access, path, DUCKHTS_HTS_IO_PROFILE_METADATA);
     if (!fp) {
-        snprintf(err, errlen, "duckhts_bam_bed_coverage: failed to open BED file '%s'", path);
+        snprintf(err, errlen, "duckhts_bam_bed_coverage: failed to open BED file '%s'%s", path,
+                 duckhts_file_access_reason(access, path));
         return -1;
     }
 
@@ -554,20 +554,27 @@ static int run_bam_bed_coverage(bam_bed_cov_bind_t *bind, char *err, size_t errl
     bam1_t *rec = NULL;
     size_t i;
 
-    fp = sam_open(bind->path, "r");
+    fp = duckhts_file_access_open(bind->access, bind->path, DUCKHTS_HTS_IO_PROFILE_INDEXED_REGION);
     if (!fp) {
-        snprintf(err, errlen, "duckhts_bam_bed_coverage: failed to open alignment file '%s'", bind->path);
+        snprintf(err, errlen, "duckhts_bam_bed_coverage: failed to open alignment file '%s'%s", bind->path,
+                 duckhts_file_access_reason(bind->access, bind->path));
         return -1;
     }
-    duckhts_apply_remote_hts_tuning(fp, bind->path,
-                                    DUCKHTS_HTS_IO_PROFILE_INDEXED_REGION);
+    /* QUAL feeds base-quality filtering. SEQ and AUX preserve CG long-CIGAR
+     * restoration; coverage does not use read names or mate fields. */
+    if (duckhts_cram_require_fields(fp, SAM_FLAG | SAM_RNAME | SAM_POS | SAM_MAPQ | SAM_CIGAR |
+                                        SAM_SEQ | SAM_QUAL | SAM_AUX) < 0) {
+        snprintf(err, errlen, "duckhts_bam_bed_coverage: failed to configure CRAM required fields");
+        sam_close(fp);
+        return -1;
+    }
     if (bind->decompression_threads > 0 &&
         hts_set_threads(fp, (int)bind->decompression_threads) < 0) {
         snprintf(err, errlen, "duckhts_bam_bed_coverage: failed to configure decompression threads");
         sam_close(fp);
         return -1;
     }
-    if (bind->reference && hts_set_fai_filename(fp, bind->reference) != 0) {
+    if (bind->reference && duckhts_file_access_set_fai_filename(bind->access, fp, bind->reference) != 0) {
         snprintf(err, errlen, "duckhts_bam_bed_coverage: failed to set CRAM reference");
         sam_close(fp);
         return -1;
@@ -584,7 +591,7 @@ static int run_bam_bed_coverage(bam_bed_cov_bind_t *bind, char *err, size_t errl
         return -1;
     }
 
-    idx = sam_index_load3(fp, bind->path, bind->index_path,
+    idx = duckhts_file_access_sam_index_load(bind->access, fp, bind->path, bind->index_path,
                           duckhts_index_save_remote_flag(bind->path, bind->index_path));
     if (!idx) {
         snprintf(err, errlen,
@@ -605,13 +612,17 @@ static int run_bam_bed_coverage(bam_bed_cov_bind_t *bind, char *err, size_t errl
 
     for (i = 0; i < bind->n_regions; i++) {
         hts_itr_t *itr;
+        int iter_rc;
         bedcov_region_t *region = &bind->regions[i];
         bedcov_tile_t *tiles = NULL;
         if (region->len <= 0) continue;
 
         itr = sam_itr_queryi(idx, region->tid, region->start, region->end);
-        if (!itr) continue;
-        while (sam_itr_next(fp, itr, rec) >= 0) {
+        if (!itr) {
+            snprintf(err, errlen, "duckhts_bam_bed_coverage: failed to create iterator for '%s'", region->chrom);
+            goto read_error;
+        }
+        while ((iter_rc = sam_itr_next(fp, itr, rec)) >= 0) {
             int64_t clip_start;
             int64_t clip_end;
             int64_t tile_start;
@@ -647,6 +658,11 @@ static int run_bam_bed_coverage(bam_bed_cov_bind_t *bind, char *err, size_t errl
             }
         }
         hts_itr_destroy(itr);
+        if (iter_rc < -1) {
+            snprintf(err, errlen, "duckhts_bam_bed_coverage: error while reading alignments for '%s'", region->chrom);
+            destroy_tile_list(tiles);
+            goto read_error;
+        }
         flush_completed_tiles(&tiles, region, bind, INT64_MAX);
         destroy_tile_list(tiles);
     }
@@ -656,6 +672,13 @@ static int run_bam_bed_coverage(bam_bed_cov_bind_t *bind, char *err, size_t errl
     sam_hdr_destroy(hdr);
     sam_close(fp);
     return 0;
+
+read_error:
+    bam_destroy1(rec);
+    hts_idx_destroy(idx);
+    sam_hdr_destroy(hdr);
+    sam_close(fp);
+    return -1;
 }
 
 static void add_result_columns(duckdb_bind_info info) {
@@ -698,9 +721,7 @@ static void bam_bed_cov_bind(duckdb_bind_info info) {
     duckdb_value path_val = duckdb_bind_get_parameter(info, 0);
     duckdb_value bed_val = duckdb_bind_get_parameter(info, 1);
     duckdb_value val;
-    char err[512];
 
-    memset(err, 0, sizeof(err));
 
     bind = (bam_bed_cov_bind_t *)duckdb_malloc(sizeof(*bind));
     if (!bind) {
@@ -720,9 +741,7 @@ static void bam_bed_cov_bind(duckdb_bind_info info) {
     bind->min_depth = 1;
     bind->max_depth = DUCKHTS_BEDCOV_DEFAULT_MAX_DEPTH;
     bind->decompression_threads = 0;
-    bind->fragment_mode = 0;
     bind->strand_outputs = 1;
-    bind->processing_threads = 0;
     duckdb_destroy_value(&path_val);
     duckdb_destroy_value(&bed_val);
 
@@ -736,6 +755,10 @@ static void bam_bed_cov_bind(duckdb_bind_info info) {
         duckdb_bind_set_error(info, "duckhts_bam_bed_coverage requires a non-empty bed_path");
         return;
     }
+    if (!duckhts_file_access_bind(info, "duckhts_bam_bed_coverage", &bind->access)) {
+        destroy_bam_bed_cov_bind(bind);
+        return;
+    }
 
     val = duckdb_bind_get_named_parameter(info, "reference");
     if (val && !duckdb_is_null_value(val)) bind->reference = duckdb_get_varchar(val);
@@ -743,10 +766,6 @@ static void bam_bed_cov_bind(duckdb_bind_info info) {
 
     val = duckdb_bind_get_named_parameter(info, "index_path");
     if (val && !duckdb_is_null_value(val)) bind->index_path = duckdb_get_varchar(val);
-    if (val) duckdb_destroy_value(&val);
-
-    val = duckdb_bind_get_named_parameter(info, "bed_index_path");
-    if (val && !duckdb_is_null_value(val)) bind->bed_index_path = duckdb_get_varchar(val);
     if (val) duckdb_destroy_value(&val);
 
     val = duckdb_bind_get_named_parameter(info, "mapq");
@@ -781,55 +800,69 @@ static void bam_bed_cov_bind(duckdb_bind_info info) {
     if (val && !duckdb_is_null_value(val)) bind->decompression_threads = duckdb_get_int64(val);
     if (val) duckdb_destroy_value(&val);
 
-    val = duckdb_bind_get_named_parameter(info, "fragment_mode");
-    if (val && !duckdb_is_null_value(val)) bind->fragment_mode = duckdb_get_bool(val) ? 1 : 0;
-    if (val) duckdb_destroy_value(&val);
-
     val = duckdb_bind_get_named_parameter(info, "strand_outputs");
     if (val && !duckdb_is_null_value(val)) bind->strand_outputs = duckdb_get_bool(val) ? 1 : 0;
     if (val) duckdb_destroy_value(&val);
 
-    val = duckdb_bind_get_named_parameter(info, "processing_threads");
-    if (val && !duckdb_is_null_value(val)) bind->processing_threads = duckdb_get_int64(val);
-    if (val) duckdb_destroy_value(&val);
-
     if (bind->mapq < 0 || bind->min_baseq < 0 || bind->min_read_len < 0 ||
         bind->require_flags < 0 || bind->exclude_flags < 0 || bind->min_depth < 0 ||
-        bind->max_depth < 0 || bind->decompression_threads < 0 || bind->processing_threads < 0) {
+        bind->max_depth < 0 || bind->decompression_threads < 0) {
         destroy_bam_bed_cov_bind(bind);
         duckdb_bind_set_error(info, "duckhts_bam_bed_coverage: numeric parameters and thread counts must be non-negative");
         return;
     }
+    if (bind->min_depth > UINT32_MAX || bind->max_depth > UINT32_MAX) {
+        destroy_bam_bed_cov_bind(bind);
+        duckdb_bind_set_error(info, "duckhts_bam_bed_coverage: min_depth and max_depth must be at most 4294967295");
+        return;
+    }
     if (bind->min_depth == 0) bind->min_depth = 1;
-    if (bind->fragment_mode) {
-        destroy_bam_bed_cov_bind(bind);
-        duckdb_bind_set_error(info, "duckhts_bam_bed_coverage: fragment_mode is not implemented yet");
-        return;
-    }
-    if (bind->processing_threads != 0) {
-        destroy_bam_bed_cov_bind(bind);
-        duckdb_bind_set_error(info, "duckhts_bam_bed_coverage: processing_threads is not implemented yet");
-        return;
-    }
 
-    if (load_bed_regions(bind->bed_path, &bind->regions, &bind->n_regions, err, sizeof(err)) != 0) {
-        destroy_bam_bed_cov_bind(bind);
-        duckdb_bind_set_error(info, err);
-        return;
-    }
-    if (run_bam_bed_coverage(bind, err, sizeof(err)) != 0) {
-        destroy_bam_bed_cov_bind(bind);
-        duckdb_bind_set_error(info, err);
-        return;
-    }
-
+    /* The BED regions are read and the coverage computed per execution
+     * (bam_bed_cov_init), so bind data stays immutable and a binder pass,
+     * PREPARE or EXPLAIN reads no alignment. */
     add_result_columns(info);
     duckdb_bind_set_bind_data(info, bind, destroy_bam_bed_cov_bind);
 }
 
+/* One execution: a copy of the bind parameters that owns this execution's
+ * regions, their coverage and the emit cursor. Parameter strings stay owned by
+ * the bind data. */
+static void destroy_bam_bed_cov_run(void *data) {
+    bam_bed_cov_bind_t *run = (bam_bed_cov_bind_t *)data;
+    if (!run) return;
+    if (run->regions) {
+        for (size_t i = 0; i < run->n_regions; i++) {
+            if (run->regions[i].chrom) duckdb_free(run->regions[i].chrom);
+            if (run->regions[i].name) duckdb_free(run->regions[i].name);
+            destroy_region_depth_arrays(&run->regions[i]);
+        }
+        free(run->regions);
+    }
+    duckdb_free(run);
+}
+
 static void bam_bed_cov_init(duckdb_init_info info) {
-    bam_bed_cov_bind_t *bind = (bam_bed_cov_bind_t *)duckdb_init_get_bind_data(info);
-    bind->emitted = 0;
+    const bam_bed_cov_bind_t *bind = (const bam_bed_cov_bind_t *)duckdb_init_get_bind_data(info);
+    bam_bed_cov_bind_t *run = (bam_bed_cov_bind_t *)duckdb_malloc(sizeof(*run));
+    char err[512];
+
+    if (!run) {
+        duckdb_init_set_error(info, "duckhts_bam_bed_coverage: out of memory");
+        return;
+    }
+    memcpy(run, bind, sizeof(*run));
+    run->regions = NULL;
+    run->n_regions = 0;
+    run->emitted = 0;
+    duckdb_init_set_init_data(info, run, destroy_bam_bed_cov_run);
+    duckdb_init_set_max_threads(info, 1);
+
+    memset(err, 0, sizeof(err));
+    if (load_bed_regions(run->access, run->bed_path, &run->regions, &run->n_regions, err, sizeof(err)) != 0 ||
+        run_bam_bed_coverage(run, err, sizeof(err)) != 0) {
+        duckdb_init_set_error(info, err[0] ? err : "duckhts_bam_bed_coverage: coverage failed");
+    }
 }
 
 static void emit_double_or_null(duckdb_vector vec, idx_t row, double value, int is_null) {
@@ -842,12 +875,12 @@ static void emit_double_or_null(duckdb_vector vec, idx_t row, double value, int 
 }
 
 static void bam_bed_cov_scan(duckdb_function_info info, duckdb_data_chunk output) {
-    bam_bed_cov_bind_t *bind = (bam_bed_cov_bind_t *)duckdb_function_get_bind_data(info);
+    bam_bed_cov_bind_t *run = (bam_bed_cov_bind_t *)duckdb_function_get_init_data(info);
     idx_t out_idx = 0;
     const idx_t max_rows = duckdb_vector_size();
 
-    while (bind->emitted < bind->n_regions && out_idx < max_rows) {
-        bedcov_region_t *r = &bind->regions[bind->emitted++];
+    while (run->emitted < run->n_regions && out_idx < max_rows) {
+        bedcov_region_t *r = &run->regions[run->emitted++];
         double interval_len = r->len > 0 ? (double)r->len : 0.0;
         duckdb_vector chrom_vec = duckdb_data_chunk_get_vector(output, BEDCOV_COL_CHROM);
         duckdb_vector start_vec = duckdb_data_chunk_get_vector(output, BEDCOV_COL_START);
@@ -938,7 +971,6 @@ void register_duckhts_bam_bed_coverage_function(duckdb_connection connection) {
     duckdb_table_function_add_parameter(tf, varchar_type);
     duckdb_table_function_add_named_parameter(tf, "reference", varchar_type);
     duckdb_table_function_add_named_parameter(tf, "index_path", varchar_type);
-    duckdb_table_function_add_named_parameter(tf, "bed_index_path", varchar_type);
     duckdb_table_function_add_named_parameter(tf, "mapq", bigint_type);
     duckdb_table_function_add_named_parameter(tf, "min_baseq", bigint_type);
     duckdb_table_function_add_named_parameter(tf, "min_read_len", bigint_type);
@@ -947,9 +979,7 @@ void register_duckhts_bam_bed_coverage_function(duckdb_connection connection) {
     duckdb_table_function_add_named_parameter(tf, "min_depth", bigint_type);
     duckdb_table_function_add_named_parameter(tf, "max_depth", bigint_type);
     duckdb_table_function_add_named_parameter(tf, "decompression_threads", bigint_type);
-    duckdb_table_function_add_named_parameter(tf, "fragment_mode", bool_type);
     duckdb_table_function_add_named_parameter(tf, "strand_outputs", bool_type);
-    duckdb_table_function_add_named_parameter(tf, "processing_threads", bigint_type);
     duckdb_table_function_set_bind(tf, bam_bed_cov_bind);
     duckdb_table_function_set_init(tf, bam_bed_cov_init);
     duckdb_table_function_set_function(tf, bam_bed_cov_scan);

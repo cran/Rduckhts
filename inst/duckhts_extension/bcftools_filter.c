@@ -1,6 +1,6 @@
 /*  filter.c -- filter expressions.
 
-    Copyright (C) 2013-2025 Genome Research Ltd.
+    Copyright (C) 2013-2026 Genome Research Ltd.
 
     Author: Petr Danecek <pd3@sanger.ac.uk>
 
@@ -133,11 +133,22 @@ struct _filter_t
     float   *tmpf;
     kstring_t tmps;
     int max_unpack, mtmpi, mtmpf, nsamples;
+    uint8_t *sample_mask;   // bitmask restricting samples for FMT->INFO calculations
+    int sample_mask_set;    // number of samples after masking, 0: sample mask not used
     struct {
         bcf1_t *line;
         int32_t *buf, nbuf, mbuf;   // GTs as obtained by bcf_get_genotypes()
         uint64_t *mask;             // GTs as mask, e.g 0/0 is 1; 0/1 is 3, max 63 unique alleles
     } cached_GT;
+    struct {
+        bcf1_t *line;
+        int n_missing;
+        int n_samples;  // to be able to calculate F_MISSING
+        int AN;
+        int m_als;      // the size of allocated AC and AF
+        int32_t *AC;    // AC,AF are of size n_allele, idx=0 is for the REF allele, i.e. Number=R, not VCF's Number=A
+        double *AF;
+    } cached_site;
 #if ENABLE_PERL_FILTERS
     PerlInterpreter *perl;
 #endif
@@ -147,7 +158,21 @@ struct _filter_t
     int n_ext;      // number of external values to fill via filter_test_ext()
     int *ext;       // types of external values to fill via filter_test_ext()
     char last_error[1024];
+    filter_readlist_fn readlist;    // DuckHTS: reads @file sample lists; NULL reads none
+    void *readlist_data;
 };
+
+/* DuckHTS: the sample list of a @file term, read by the caller's reader. A
+ * filter without one reads no file. reason receives the cause of a failure. */
+static char **filter_readlist(filter_t *filter, const char *path, int *n,
+                              char *reason, size_t reason_size)
+{
+    reason[0] = 0;
+    if ( filter && filter->readlist )
+        return filter->readlist(filter->readlist_data, path, n, reason, reason_size);
+    snprintf(reason, reason_size, " (this caller reads no sample-list file)");
+    return NULL;
+}
 
 #if defined(_MSC_VER)
 #define DUCKHTS_FILTER_THREAD_LOCAL __declspec(thread)
@@ -318,15 +343,15 @@ inline static void tok_init_samples(token_t *atok, token_t *btok, token_t *rtok)
 static int filters_next_token(char **str, int *len)
 {
     char *tmp = *str;
-    while ( *tmp && isspace(*tmp) ) tmp++;
+    while ( *tmp && isspace_c(*tmp) ) tmp++;
     *str = tmp;
     *len = 0;
 
     // test for doubles: d.ddde[+-]dd
-    if ( isdigit(*str[0]) || *str[0]=='.' )   // strtod would eat +/-
+    if ( isdigit_c(*str[0]) || *str[0]=='.' )   // strtod would eat +/-
     {
         double HTS_UNUSED v = strtod(*str, &tmp);
-        if ( *str!=tmp && (!tmp[0] || !isalnum(tmp[0])) )
+        if ( *str!=tmp && (!tmp[0] || !isalnum_c(tmp[0])) )
         {
             *len = tmp - (*str);
             return TOK_VAL;
@@ -381,7 +406,7 @@ static int filters_next_token(char **str, int *len)
 
     if ( tmp[0]=='@' )  // file name
     {
-        while ( *tmp && !isspace(*tmp) && *tmp!='=' && *tmp!='!' ) tmp++;
+        while ( *tmp && !isspace_c(*tmp) && *tmp!='=' && *tmp!='!' ) tmp++;
         *len = tmp - (*str);
         return TOK_VAL;
     }
@@ -393,7 +418,7 @@ static int filters_next_token(char **str, int *len)
         {
             if ( tmp[0]=='"' ) break;
             if ( tmp[0]=='\'' ) break;
-            if ( isspace(tmp[0]) ) break;
+            if ( isspace_c(tmp[0]) ) break;
             if ( tmp[0]=='<' ) break;
             if ( tmp[0]=='>' ) break;
             if ( tmp[0]=='=' ) break;
@@ -524,11 +549,14 @@ char *expand_path(char *path)
         if ( !path[1] || path[1] == '/' )
         {
 #ifdef _WIN32
-            kputs(getenv("HOMEDRIVE"), &str);
-            kputs(getenv("HOMEPATH"), &str);
+            char *homedrive = getenv("HOMEDRIVE");
+            char *homepath = getenv("HOMEPATH");
+            if (homedrive) kputs(homedrive, &str);
+            if (homepath) kputs(homepath, &str);
 #else
             // ~ or ~/path
-            kputs(getenv("HOME"), &str);
+            char *home = getenv("HOME");
+            if (home) kputs(home, &str); else kputc('.', &str);
             if ( path[1] ) kputs(path+1, &str);
 #endif
         }
@@ -593,7 +621,7 @@ static int filters_cache_genotypes(filter_t *flt, bcf1_t *line)
                 flt->cached_GT.nbuf = 0;
                 return -1;
             }
-            flt->cached_GT.mask[i] |= 1<<allele;
+            flt->cached_GT.mask[i] |= 1ULL<<allele;
         }
     }
     return 0;
@@ -758,7 +786,7 @@ static void filters_cmp_string_hash(token_t *atok, token_t *btok, token_t *rtok,
     if ( rtok->tok_type!=TOK_EQ && rtok->tok_type!=TOK_NE )
         error("Only == and != operators are supported for strings read from a file\n");
     if ( !btok->is_str )
-        error("Error: Lookup of values from a file is currenlty supported only for strings\n");
+        error("Error: Lookup of values from a file is currently supported only for strings\n");
 
     // INFO
     if ( !btok->nsamples )
@@ -1136,7 +1164,7 @@ static void filters_set_format_int(filter_t *flt, bcf1_t *line, token_t *tok)
             int k, j = 0;
             for (k=0; k<nsrc1; k++) // source values are AD[0..nsrc1]
             {
-                if ( !(flt->cached_GT.mask[i] & (1<<k)) ) continue;
+                if ( !(flt->cached_GT.mask[i] & (1ULL<<k)) ) continue;
                 dst[j++] = src[k];
             }
             if ( !j ) { bcf_double_set_missing(dst[j]); j++; }
@@ -1221,7 +1249,7 @@ static void filters_set_format_float(filter_t *flt, bcf1_t *line, token_t *tok)
             int k, j = 0;
             for (k=0; k<nsrc1; k++) // source values are AF[0..nsrc1]
             {
-                if ( !(flt->cached_GT.mask[i] & (1<<k)) ) continue;
+                if ( !(flt->cached_GT.mask[i] & (1ULL<<k)) ) continue;
                 if ( bcf_float_is_missing(src[k]) )
                     bcf_double_set_missing(dst[j]);
                 else if ( bcf_float_is_vector_end(src[k]) )
@@ -1302,7 +1330,7 @@ static void filters_set_format_string(filter_t *flt, bcf1_t *line, token_t *tok)
             }
             else if ( tok->idx == -3 )  // given by GT index, e.g. AD[:GT]
             {
-                if ( flt->cached_GT.mask[i] & (1<<idx) ) keep = 1;
+                if ( flt->cached_GT.mask[i] & (1ULL<<idx) ) keep = 1;
             }
             else    // given as a list, e.g. AD[:0,3]
             {
@@ -1575,26 +1603,81 @@ static void filters_set_nalt(filter_t *flt, bcf1_t *line, token_t *tok)
     tok->nvalues = 1;
     tok->values[0] = line->n_allele - 1;
 }
+#define CACHED flt->cached_site
+static int filters_cache_AC_stats(filter_t *flt, bcf1_t *line)
+{
+    if ( CACHED.line==line ) return CACHED.n_samples > 0 ? 0 : -1;
+    CACHED.line = line;
+
+    if ( CACHED.m_als < line->n_allele )
+    {
+        CACHED.m_als = line->n_allele;
+        CACHED.AC = realloc(CACHED.AC,sizeof(*CACHED.AC)*CACHED.m_als);
+        CACHED.AF = realloc(CACHED.AF,sizeof(*CACHED.AF)*CACHED.m_als);
+    }
+
+    int i,j;
+    if ( !flt->sample_mask_set && bcf_calc_ac(flt->hdr, line, CACHED.AC, BCF_UN_INFO)>0 )
+    {
+        // all samples, can reuse INFO/AC,AN etc, when available
+        CACHED.n_samples = line->n_sample;
+        CACHED.n_missing = -1;  // cannot determine n_missing from INFO
+        CACHED.AN = 0;
+        for (i=0; i<line->n_allele; i++) CACHED.AN += CACHED.AC[i];
+        for (i=0; i<line->n_allele; i++) CACHED.AF[i] = CACHED.AN ? (double)CACHED.AC[i]/CACHED.AN : 0;
+        return 0;
+    }
+
+    CACHED.n_samples = flt->sample_mask_set ? flt->sample_mask_set : line->n_sample;
+    CACHED.n_missing = 0;
+    CACHED.AN = 0;
+    for (i=0; i<line->n_allele; i++) CACHED.AC[i] = 0;
+
+    int ngt = bcf_get_genotypes(flt->hdr, line, &flt->tmpi, &flt->mtmpi);
+    int ngt1 = ngt/line->n_sample;
+    for (i=0; i<line->n_sample; i++)
+    {
+        if ( flt->sample_mask_set && !flt->sample_mask[i] ) continue;
+        int32_t *ptr = flt->tmpi + ngt1*i;
+        int is_missing = 1;
+        for (j=0; j<ngt1; j++)
+        {
+            if ( bcf_gt_is_missing(ptr[j]) ) continue;
+            if ( ptr[j]==bcf_int32_vector_end ) break;
+            int ial = bcf_gt_allele(ptr[j]);
+            if ( ial >= line->n_allele )
+            {
+                static int warned = 0;
+                if ( !warned )
+                {
+                    fprintf(stderr,"The allele index too large (%d), skipping GT parsing at this site %s:%"PRId64". "
+                                   "(This warning is printed only once.)\n", ial,bcf_seqname(flt->hdr,line),line->pos+1);
+                    warned = 1;
+                }
+                CACHED.n_samples = 0;
+                return -1;
+            }
+            CACHED.AC[ial]++;
+            CACHED.AN++;
+            is_missing = 0;
+        }
+        if ( is_missing ) CACHED.n_missing++;
+    }
+    for (i=0; i<line->n_allele; i++) CACHED.AF[i] = CACHED.AN ? (double)CACHED.AC[i]/CACHED.AN : 0;
+    return 0;
+}
 static void filters_set_ac(filter_t *flt, bcf1_t *line, token_t *tok)
 {
-    hts_expand(int32_t, line->n_allele, flt->mtmpi, flt->tmpi);
-    if ( !bcf_calc_ac(flt->hdr, line, flt->tmpi, BCF_UN_INFO|BCF_UN_FMT) )
+    if ( filters_cache_AC_stats(flt,line) || !CACHED.AN )
     {
         tok->nvalues = 0;
         return;
     }
-    int i, an = flt->tmpi[0];
-    for (i=1; i<line->n_allele; i++) an += flt->tmpi[i];
-    if ( !an )
-    {
-        tok->nvalues = 0;
-        return;
-    }
-    flt->tmpi[0] = an;  // for filters_set_[mac|af|maf]
+    // Here tok->idx is relative to ALT, i.e. interpreted as VCF's Number=A
     if ( tok->idx>=0 )
     {
         tok->nvalues = 1;
-        tok->values[0] = tok->idx+1<line->n_allele ? flt->tmpi[tok->idx+1] : 0;
+        tok->values[0] = tok->idx+1<line->n_allele ? CACHED.AC[tok->idx+1] : 0;
     }
     else if ( line->n_allele==1 )   // no ALT
     {
@@ -1603,45 +1686,84 @@ static void filters_set_ac(filter_t *flt, bcf1_t *line, token_t *tok)
     }
     else
     {
+        int i;
         hts_expand(double,line->n_allele,tok->mvalues,tok->values);
         for (i=1; i<line->n_allele; i++)
-            tok->values[i-1] = flt->tmpi[i];
+            tok->values[i-1] = CACHED.AC[i];
         tok->nvalues = line->n_allele - 1;
     }
 }
 static void filters_set_an(filter_t *flt, bcf1_t *line, token_t *tok)
 {
-    filters_set_ac(flt,line,tok);
-    tok->values[0] = tok->nvalues ? flt->tmpi[0] : 0;
     tok->nvalues = 1;
+    if ( filters_cache_AC_stats(flt,line)==0 )
+        tok->values[0] = CACHED.AN;
+    else
+        tok->values[0] = 0;
 }
 static void filters_set_mac(filter_t *flt, bcf1_t *line, token_t *tok)
 {
-    filters_set_ac(flt,line,tok);
-    if ( !tok->nvalues ) return;
-    int i, an = flt->tmpi[0];
-    for (i=0; i<tok->nvalues; i++)
-        if ( tok->values[i] > an*0.5 ) tok->values[i] = an - tok->values[i];
+    if ( filters_cache_AC_stats(flt,line)!=0 || !CACHED.AN )
+    {
+        tok->nvalues = 0;
+        return;
+    }
+
+    tok->nvalues = 1;
+    int i, min = INT_MAX;
+    for (i=0; i<line->n_allele; i++)
+        if ( CACHED.AC[i] && CACHED.AC[i] < min ) min = CACHED.AC[i];
+
+    if ( !min ) tok->nvalues = 0;
+    else if ( min==CACHED.AN ) tok->values[0] = 0;
+    else tok->values[0] = min;
 }
 static void filters_set_af(filter_t *flt, bcf1_t *line, token_t *tok)
 {
-    filters_set_ac(flt,line,tok);
-    if ( !tok->nvalues ) return;
-    int i, an = flt->tmpi[0];
-    for (i=0; i<tok->nvalues; i++)
-        tok->values[i] /= (double)an;
+    if ( filters_cache_AC_stats(flt,line) || !CACHED.AN )
+    {
+        tok->nvalues = 0;
+        return;
+    }
+    // Here tok->idx is relative to ALT, i.e. interpreted as VCF's Number=A
+    if ( tok->idx>=0 )
+    {
+        tok->nvalues = 1;
+        tok->values[0] = tok->idx+1<line->n_allele ? CACHED.AF[tok->idx+1] : 0;
+    }
+    else if ( line->n_allele==1 )   // no ALT
+    {
+        tok->nvalues = 1;
+        tok->values[0] = 0;
+    }
+    else
+    {
+        int i;
+        hts_expand(double,line->n_allele,tok->mvalues,tok->values);
+        for (i=1; i<line->n_allele; i++)
+            tok->values[i-1] = CACHED.AF[i];
+        tok->nvalues = line->n_allele - 1;
+    }
 }
 static void filters_set_maf(filter_t *flt, bcf1_t *line, token_t *tok)
 {
-    filters_set_ac(flt,line,tok);
-    if ( !tok->nvalues ) return;
-    int i, an = flt->tmpi[0];
-    for (i=0; i<tok->nvalues; i++)
+    if ( filters_cache_AC_stats(flt,line)!=0 || !CACHED.AN )
     {
-        tok->values[i] /= (double)an;
-        if ( tok->values[i] > 0.5 ) tok->values[i] = 1 - tok->values[i];
+        tok->nvalues = 0;
+        return;
     }
+
+    tok->nvalues = 1;
+    int i;
+    double min = INFINITY;
+    for (i=0; i<line->n_allele; i++)
+        if ( CACHED.AF[i] && CACHED.AF[i] < min ) min = CACHED.AF[i];
+
+    if ( !min ) tok->nvalues = 0;
+    else if ( min==1 ) tok->values[0] = 0;
+    else tok->values[0] = min;
 }
+#undef CACHED
 
 static int func_max(filter_t *flt, bcf1_t *line, token_t *rtok, token_t **stack, int nstack)
 {
@@ -1888,7 +2010,7 @@ static int func_median(filter_t *flt, bcf1_t *line, token_t *rtok, token_t **sta
 static int func_smpl_median(filter_t *flt, bcf1_t *line, token_t *rtok, token_t **stack, int nstack)
 {
     token_t *tok = stack[nstack - 1];
-    if ( !tok->nsamples ) return func_avg(flt,line,rtok,stack,nstack);
+    if ( !tok->nsamples ) return func_median(flt,line,rtok,stack,nstack);
     rtok->nsamples = tok->nsamples;
     rtok->nvalues  = tok->nsamples;
     rtok->nval1 = 1;
@@ -1966,7 +2088,7 @@ static int func_stddev(filter_t *flt, bcf1_t *line, token_t *rtok, token_t **sta
 static int func_smpl_stddev(filter_t *flt, bcf1_t *line, token_t *rtok, token_t **stack, int nstack)
 {
     token_t *tok = stack[nstack - 1];
-    if ( !tok->nsamples ) return func_avg(flt,line,rtok,stack,nstack);
+    if ( !tok->nsamples ) return func_stddev(flt,line,rtok,stack,nstack);
     rtok->nsamples = tok->nsamples;
     rtok->nvalues  = tok->nsamples;
     rtok->nval1 = 1;
@@ -2038,7 +2160,7 @@ static int func_sum(filter_t *flt, bcf1_t *line, token_t *rtok, token_t **stack,
 static int func_smpl_sum(filter_t *flt, bcf1_t *line, token_t *rtok, token_t **stack, int nstack)
 {
     token_t *tok = stack[nstack - 1];
-    if ( !tok->nsamples ) return func_avg(flt,line,rtok,stack,nstack);
+    if ( !tok->nsamples ) return func_sum(flt,line,rtok,stack,nstack);
     rtok->nsamples = tok->nsamples;
     rtok->nvalues  = tok->nsamples;
     rtok->nval1 = 1;
@@ -2141,7 +2263,7 @@ static int func_count(filter_t *flt, bcf1_t *line, token_t *rtok, token_t **stac
 static int func_smpl_count(filter_t *flt, bcf1_t *line, token_t *rtok, token_t **stack, int nstack)
 {
     token_t *tok = stack[nstack - 1];
-    if ( !tok->nsamples ) return func_max(flt,line,rtok,stack,nstack);
+    if ( !tok->nsamples ) return func_count(flt,line,rtok,stack,nstack);
     rtok->nsamples = tok->nsamples;
     rtok->nvalues  = tok->nsamples;
     rtok->nval1 = 1;
@@ -2924,22 +3046,24 @@ static int vector_logic_and(filter_t *filter, bcf1_t *line, token_t *rtok, token
         } \
     } \
 }
-static int _regex_vector_strings(regex_t *regex, char *str, size_t len, int logic, int *missing_logic)
+// Returns true if any comma-separated element satisfies the ~ or !~ comparison.
+static int _regex_vector_strings(regex_t *regex, char *str, size_t len, int logic)
 {
     char *end = str + len;
     while ( str < end && *str )
     {
         char *mid = str;
         while ( mid < end && *mid && *mid!=',' ) mid++;
-        int miss = mid - str == 1 && str[0]=='.' ? 1 : 0;
-        int match = ( miss && missing_logic[miss] ) ? 1 : 0;
-        if ( logic==TOK_NLIKE ) match = match ? 0 : 1;
-        if ( match ) return 1;
-        char tmp = *mid; *mid = 0;
-        match = regexec(regex, str, 0,NULL,0) ? 0 : 1;
+
+        // Temporarily terminate this element for regexec().
+        char tmp = *mid;
+        *mid = 0;
+        int match = regexec(regex, str, 0,NULL,0) ? 0 : 1;
         *mid = tmp;
+
         if ( logic==TOK_NLIKE ) match = match ? 0 : 1;
         if ( match ) return 1;
+
         if ( !*mid ) break;
         str = mid + 1;
     }
@@ -3004,6 +3128,10 @@ static void cmp_vector_strings(token_t *atok, token_t *btok, token_t *rtok)
     FILTER_REQUIRE( !atok->nsamples || !btok->nsamples );
     FILTER_REQUIRE( (!regex && (logic==TOK_EQ || logic==TOK_NE)) || (regex && (logic==TOK_LIKE || logic==TOK_NLIKE)) );
 
+    // missing_logic[x]:
+    //   0 .. can any comparison involving missing values pass?
+    //   1 .. result when exactly one operand is missing
+    //   2 .. result when both operands are missing
     int missing_logic[] = {0,0,0};
     if ( logic==TOK_EQ || logic==TOK_LIKE ) missing_logic[0] = missing_logic[2] = 1;
     else if ( logic==TOK_NE || logic==TOK_NLIKE ) missing_logic[0] = missing_logic[1] = 1;
@@ -3022,8 +3150,7 @@ static void cmp_vector_strings(token_t *atok, token_t *btok, token_t *rtok)
         else
         {
             token_t *tok = atok->regex ? btok : atok;
-            rtok->pass_site = _regex_vector_strings(regex, tok->str_value.s, tok->str_value.l, logic, missing_logic);
-    fprintf(stderr,"pass=%d [%s]\n",rtok->pass_site,tok->str_value.s);
+            rtok->pass_site = _regex_vector_strings(regex, tok->str_value.s, tok->str_value.l, logic);
         }
         return;
     }
@@ -3068,7 +3195,7 @@ static void cmp_vector_strings(token_t *atok, token_t *btok, token_t *rtok)
         if ( !rtok->usmpl[i] ) continue;
         int match;
         if ( regex )
-            match = _regex_vector_strings(regex, xtok->str_value.s + i*xtok->nval1, xtok->nval1, logic, missing_logic);
+            match = _regex_vector_strings(regex, xtok->str_value.s + i*xtok->nval1, xtok->nval1, logic);
         else
             match = _match_vector_strings(xtok->str_value.s + i*xtok->nval1, xtok->nval1, ytok->str_value.s, ytok->str_value.l, logic, missing_logic);
         if ( match ) { rtok->pass_samples[i] = 1; rtok->pass_site = 1; }
@@ -3161,12 +3288,13 @@ static int parse_idxs(char *tag_idx, int **idxs, int *nidxs, int *idx)
     goto fail; \
 } while (0)
 
-static int parse_tag_idx(bcf_hdr_t *hdr, int is_fmt, char *tag, char *tag_idx, token_t *tok,
+static int parse_tag_idx(filter_t *filter, bcf_hdr_t *hdr, int is_fmt, char *tag, char *tag_idx, token_t *tok,
                          char *err, size_t err_sz)   // tag_idx points just after "TAG["
 {
     int i, len = strlen(tag_idx);
     char *ori = NULL, *fname = NULL;
     char **list = NULL;
+    char read_reason[512] = "";
     int nsmpl = 0;
     int *idxs1 = NULL, nidxs1 = 0, idx1 = 0;
     int *idxs2 = NULL, nidxs2 = 0, idx2 = 0;
@@ -3190,7 +3318,7 @@ static int parse_tag_idx(bcf_hdr_t *hdr, int is_fmt, char *tag, char *tag_idx, t
         if ( strlen(fname) > 2 && fname[1] == ':' ) // Deal with Windows paths, such as 'C:\..'
             colon = strrchr(fname+2, ':');
 #endif
-        list = hts_readlist(fname, 1, &nsmpl);
+        list = filter_readlist(filter, fname, &nsmpl, read_reason, sizeof(read_reason));
         if ( !list && colon )
         {
             char *fname_colon;
@@ -3204,9 +3332,9 @@ static int parse_tag_idx(bcf_hdr_t *hdr, int is_fmt, char *tag, char *tag_idx, t
             fname_colon = strrchr(fname, ':');
             if ( !fname_colon ) PARSE_TAG_FAIL("Could not parse the index: %s\n", ori);
             *fname_colon = 0;
-            list = hts_readlist(fname, 1, &nsmpl);
+            list = filter_readlist(filter, fname, &nsmpl, read_reason, sizeof(read_reason));
         }
-        if ( !list ) PARSE_TAG_FAIL("Could not read: %s\n", fname);
+        if ( !list ) PARSE_TAG_FAIL("Could not read: %s%s\n", fname, read_reason);
         has_subfield = colon != NULL;
         free(fname);
         fname = NULL;
@@ -3405,11 +3533,12 @@ static int filters_init1(filter_t *filter, char *str, int len, token_t *tok)
         int i, n;
         char **list;
         if ( !fname ) error("Could not allocate memory\n");
-        list = hts_readlist(fname, 1, &n);
+        char read_reason[512];
+        list = filter_readlist(filter, fname, &n, read_reason, sizeof(read_reason));
         if ( !list )
         {
-            char read_error[512];
-            snprintf(read_error, sizeof(read_error), "Could not read: %s\n", fname);
+            char read_error[1024];
+            snprintf(read_error, sizeof(read_error), "Could not read: %s%s\n", fname, read_reason);
             free(fname);
             error("%s", read_error);
         }
@@ -3418,7 +3547,7 @@ static int filters_init1(filter_t *filter, char *str, int len, token_t *tok)
         for (i=0; i<n; i++)
         {
             char *se = list[i];
-            while ( *se && !isspace(*se) ) se++;
+            while ( *se && !isspace_c(*se) ) se++;
             *se = 0;
             if ( !khash_str2int_has_key(tok->hash,list[i]) )
                 khash_str2int_inc(tok->hash,list[i]);
@@ -3576,7 +3705,7 @@ static int filters_init1(filter_t *filter, char *str, int len, token_t *tok)
     if ( is_array )
     {
         char parse_err[512];
-        if ( parse_tag_idx(filter->hdr, is_fmt, tmp.s, tmp.s+is_array, tok,
+        if ( parse_tag_idx(filter, filter->hdr, is_fmt, tmp.s, tmp.s+is_array, tok,
                            parse_err, sizeof(parse_err)) != 0 )
             FILTER_INIT_FAIL("%s", parse_err);
         if ( tok->idx==-3 && bcf_hdr_id2length(filter->hdr,BCF_HL_FMT,tok->hdr_id)!=BCF_VL_R )
@@ -3677,6 +3806,7 @@ static int filters_init1(filter_t *filter, char *str, int len, token_t *tok)
         filter->max_unpack |= BCF_UN_FMT;
         tok->setter = &filters_set_ac;
         tok->tag = strdup("AC");
+        tok->idx = -2;
         tok->ht_type = BCF_HT_INT;
         free(tmp.s);
         return 0;
@@ -3695,6 +3825,7 @@ static int filters_init1(filter_t *filter, char *str, int len, token_t *tok)
         filter->max_unpack |= max_ac_an_unpack(filter->hdr);
         tok->setter = &filters_set_af;
         tok->tag = strdup("AF");
+        tok->idx = -2;
         tok->ht_type = BCF_HT_REAL;
         free(tmp.s);
         return 0;
@@ -3771,7 +3902,7 @@ static void filter_debug_print(token_t *toks, token_t **tok_ptrs, int ntoks)
 
 static void str_to_lower(char *str)
 {
-    while ( *str ) { *str = tolower(*str); str++; }
+    while ( *str ) { *str = tolower_c(*str); str++; }
 }
 static int perl_exec(filter_t *flt, bcf1_t *line, token_t *rtok, token_t **stack, int nstack)
 {
@@ -3836,7 +3967,7 @@ static int perl_exec(filter_t *flt, bcf1_t *line, token_t *rtok, token_t **stack
 static void perl_init(filter_t *filter, char **str)
 {
     char *beg = *str;
-    while ( *beg && isspace(*beg) ) beg++;
+    while ( *beg && isspace_c(*beg) ) beg++;
     if ( !*beg ) return;
     if ( strncasecmp("perl:", beg, 5) ) return;
 #if ENABLE_PERL_FILTERS
@@ -3972,7 +4103,8 @@ err:
 } while (0)
 
 // Parse filter expression and convert to reverse polish notation. Dijkstra's shunting-yard algorithm
-static filter_t *filter_init_(bcf_hdr_t *hdr, const char *str, int exit_on_error)
+static filter_t *filter_init_(bcf_hdr_t *hdr, const char *str, int exit_on_error,
+                              filter_readlist_fn readlist, void *readlist_data)
 {
     filter_t *filter = (filter_t *) calloc(1,sizeof(filter_t));
     volatile int nops = 0, mops = 0;    // operators stack
@@ -3983,6 +4115,8 @@ static filter_t *filter_init_(bcf_hdr_t *hdr, const char *str, int exit_on_error
     char **volatile arg_list = NULL;
     volatile int arg_count = 0;
     if ( !filter ) return NULL;
+    filter->readlist = readlist;
+    filter->readlist_data = readlist_data;
     filter->str = strdup(str);
     filter->hdr = hdr;
     filter->max_unpack |= BCF_UN_STR;
@@ -4104,7 +4238,7 @@ static filter_t *filter_init_(bcf_hdr_t *hdr, const char *str, int exit_on_error
 
                 if ( ret == TOK_PERLSUB )
                 {
-                    while ( *beg && ((isalnum(*beg) && !ispunct(*beg)) || *beg=='_') ) beg++;
+                    while ( *beg && ((isalnum_c(*beg) && !ispunct_c(*beg)) || *beg=='_') ) beg++;
                     if ( *beg!='(' ) error("[%s:%d] Could not parse the expression: %s\n", __FILE__,__LINE__,str);
 
                     // the subroutine name
@@ -4176,7 +4310,7 @@ static filter_t *filter_init_(bcf_hdr_t *hdr, const char *str, int exit_on_error
         }
         else if ( !len )    // all tokes read or an error
         {
-            if ( *tmp && !isspace(*tmp) ) error("Could not parse the expression: [%s]\n", str);
+            if ( *tmp && !isspace_c(*tmp) ) error("Could not parse the expression: [%s]\n", str);
             break;     // all tokens read
         }
         else           // TOK_VAL: annotation name or value
@@ -4223,7 +4357,8 @@ static filter_t *filter_init_(bcf_hdr_t *hdr, const char *str, int exit_on_error
     // At this point we also initialize regex expressions which, in RPN, must precede the LIKE/NLIKE operator.
     // Additionally, treat "." as missing value rather than a string in numeric equalities; that
     // @file is only used with ID; etc.
-    // This code is fragile: improve me.
+    // DuckHTS deviation from bcftools 1.25: validate neighboring token indices
+    // before interpreting incomplete expressions; errors use the recovery path.
     static int comma_separator_warned = 0;
     int i;
     for (i=0; i<nout; i++)
@@ -4233,7 +4368,8 @@ static filter_t *filter_init_(bcf_hdr_t *hdr, const char *str, int exit_on_error
 
         if ( out[i].hash )
         {
-            int j = out[i+1].tok_type==TOK_VAL ? i+1 : i-1;
+            int j = i+1<nout && out[i+1].tok_type==TOK_VAL ? i+1 : i-1;
+            if ( j<0 ) error("Could not parse the expression: %s\n", filter->str);
             if ( out[j].comparator!=filters_cmp_id )
             {
                 if ( out[j].comparator ) error("Error: could not parse the expression with \"@file_name\" syntax (possible todo)\n");
@@ -4247,6 +4383,7 @@ static filter_t *filter_init_(bcf_hdr_t *hdr, const char *str, int exit_on_error
         if ( out[i].tok_type==TOK_EQ || out[i].tok_type==TOK_NE )
         {
             // Look for j="." and k numeric type
+            if ( i<2 ) error("Could not parse the expression: %s\n", filter->str);
             int j = i-1, k = i-2;
             if ( !out[j].is_str ) { k = i-1, j = i-2; }
             if ( out[j].is_str && out[j].key && !strcmp(".",out[j].key) )
@@ -4265,6 +4402,7 @@ static filter_t *filter_init_(bcf_hdr_t *hdr, const char *str, int exit_on_error
         }
         if ( out[i].tok_type==TOK_LIKE || out[i].tok_type==TOK_NLIKE )
         {
+            if ( i<2 ) error("Could not parse the expression: %s\n", filter->str);
             int j = i-1;
             if ( !out[j].key )
                 error("Could not parse the expression, wrong value for regex operator: %s\n", filter->str);
@@ -4287,8 +4425,8 @@ static filter_t *filter_init_(bcf_hdr_t *hdr, const char *str, int exit_on_error
         if ( out[i].is_str && out[i].tok_type==TOK_VAL && out[i].key && strchr(out[i].key,',') )
         {
             int print_note = 0;
-            if ( out[i+1].tok_type==TOK_EQ || (out[i+1].is_str && out[i+2].tok_type==TOK_EQ) ) print_note = 1;
-            else if ( out[i+1].tok_type==TOK_NE || (out[i+1].is_str && out[i+2].tok_type==TOK_NE) ) print_note = 1;
+            if ( i+1<nout && (out[i+1].tok_type==TOK_EQ || (out[i+1].is_str && i+2<nout && out[i+2].tok_type==TOK_EQ)) ) print_note = 1;
+            else if ( i+1<nout && (out[i+1].tok_type==TOK_NE || (out[i+1].is_str && i+2<nout && out[i+2].tok_type==TOK_NE)) ) print_note = 1;
             if ( print_note && !comma_separator_warned )
             {
                 comma_separator_warned = 1;
@@ -4306,9 +4444,10 @@ static filter_t *filter_init_(bcf_hdr_t *hdr, const char *str, int exit_on_error
             int itok, ival;
             if ( out[i+1].tok_type==TOK_EQ || out[i+1].tok_type==TOK_NE ) ival = i - 1, itok = i + 1;
             else if ( out[i+1].tok_type==TOK_LIKE || out[i+1].tok_type==TOK_NLIKE ) ival = i - 1, itok = i + 1;
-            else if ( out[i+2].tok_type==TOK_EQ || out[i+2].tok_type==TOK_NE ) itok = i + 2, ival = i + 1;
-            else if ( out[i+2].tok_type==TOK_LIKE || out[i+2].tok_type==TOK_NLIKE ) itok = i + 2, ival = i + 1;
+            else if ( i+2<nout && (out[i+2].tok_type==TOK_EQ || out[i+2].tok_type==TOK_NE) ) itok = i + 2, ival = i + 1;
+            else if ( i+2<nout && (out[i+2].tok_type==TOK_LIKE || out[i+2].tok_type==TOK_NLIKE) ) itok = i + 2, ival = i + 1;
             else error("[%s:%d %s] Could not parse the expression: %s\n",  __FILE__,__LINE__,__FUNCTION__, filter->str);
+            if ( ival<0 || !out[ival].key ) error("Could not parse the expression: %s\n", filter->str);
             if ( !strcasecmp(out[ival].key,"snp") || !strcasecmp(out[ival].key,"snps") ) { out[ival].threshold = VCF_SNP<<1; out[ival].is_str = 0; }
             else if ( !strcasecmp(out[ival].key,"indel") || !strcasecmp(out[ival].key,"indels") ) { out[ival].threshold = VCF_INDEL<<1; out[ival].is_str = 0; }
             else if ( !strcasecmp(out[ival].key,"mnp") || !strcasecmp(out[ival].key,"mnps") ) { out[ival].threshold = VCF_MNP<<1; out[ival].is_str = 0; }
@@ -4329,10 +4468,11 @@ static filter_t *filter_init_(bcf_hdr_t *hdr, const char *str, int exit_on_error
             int ival;
             if ( out[i+1].tok_type==TOK_EQ || out[i+1].tok_type==TOK_NE ) ival = i - 1;
             else if ( out[i+1].tok_type==TOK_LIKE || out[i+1].tok_type==TOK_NLIKE ) ival = i - 1;
-            else if ( out[i+2].tok_type==TOK_EQ || out[i+2].tok_type==TOK_NE ) ival = i + 1;
-            else if ( out[i+2].tok_type==TOK_LIKE || out[i+2].tok_type==TOK_NLIKE ) ival = i + 1;
+            else if ( i+2<nout && (out[i+2].tok_type==TOK_EQ || out[i+2].tok_type==TOK_NE) ) ival = i + 1;
+            else if ( i+2<nout && (out[i+2].tok_type==TOK_LIKE || out[i+2].tok_type==TOK_NLIKE) ) ival = i + 1;
             else error("[%s:%d %s] Could not parse the expression: %s\n",  __FILE__,__LINE__,__FUNCTION__, filter->str);
 
+            if ( ival<0 ) error("Could not parse the expression: %s\n", filter->str);
             if ( !out[ival].key ) error("Comparison between samples is not supported, sorry!\n");
 
             // assign correct setters and unify expressions, eg ar->ra, HOM->hom, etc
@@ -4357,11 +4497,11 @@ static filter_t *filter_init_(bcf_hdr_t *hdr, const char *str, int exit_on_error
             if ( out[i+1].tok_type==TOK_EQ || out[i+1].tok_type==TOK_NE ) ival = i - 1;
             else if ( out[i+1].tok_type==TOK_LIKE ) out[i+1].tok_type = TOK_IN, ival = i - 1;
             else if ( out[i+1].tok_type==TOK_NLIKE ) out[i+1].tok_type = TOK_NOT_IN, ival = i - 1;
-            else if ( out[i+2].tok_type==TOK_EQ || out[i+2].tok_type==TOK_NE ) ival = ++i;
-            else if ( out[i+2].tok_type==TOK_LIKE ) out[i+2].tok_type = TOK_IN, ival = ++i;
-            else if ( out[i+2].tok_type==TOK_NLIKE ) out[i+2].tok_type = TOK_NOT_IN, ival = ++i;
+            else if ( i+2<nout && (out[i+2].tok_type==TOK_EQ || out[i+2].tok_type==TOK_NE) ) ival = ++i;
+            else if ( i+2<nout && out[i+2].tok_type==TOK_LIKE ) out[i+2].tok_type = TOK_IN, ival = ++i;
+            else if ( i+2<nout && out[i+2].tok_type==TOK_NLIKE ) out[i+2].tok_type = TOK_NOT_IN, ival = ++i;
             else error("[%s:%d %s] Could not parse the expression: %s\n",  __FILE__,__LINE__,__FUNCTION__, filter->str);
-            if ( out[ival].tok_type!=TOK_VAL || !out[ival].key )
+            if ( ival<0 || out[ival].tok_type!=TOK_VAL || !out[ival].key )
                 error("[%s:%d %s] Could not parse the expression, an unquoted string value perhaps? %s\n", __FILE__,__LINE__,__FUNCTION__, filter->str);
             token_t *tok = &out[ival];
             char *bp = tok->key;
@@ -4395,6 +4535,11 @@ static filter_t *filter_init_(bcf_hdr_t *hdr, const char *str, int exit_on_error
         }
     }
     filter->nsamples = filter->max_unpack&BCF_UN_FMT ? bcf_hdr_nsamples(filter->hdr) : 0;
+    if ( filter->nsamples )
+    {
+        filter->sample_mask = (uint8_t*) malloc(filter->nsamples);
+        if ( !filter->sample_mask ) error("Could not allocate %d bytes\n",filter->nsamples);
+    }
     for (i=0; i<nout; i++)
     {
         if ( out[i].tok_type==TOK_MAX )      { out[i].func = func_max; out[i].tok_type = TOK_FUNC; }
@@ -4452,11 +4597,16 @@ static filter_t *filter_init_(bcf_hdr_t *hdr, const char *str, int exit_on_error
 
 filter_t *filter_parse(bcf_hdr_t *hdr, const char *str)
 {
-    return filter_init_(hdr, str, 0);
+    return filter_init_(hdr, str, 0, NULL, NULL);
+}
+filter_t *filter_parse_with_reader(bcf_hdr_t *hdr, const char *str,
+                                   filter_readlist_fn reader, void *reader_data)
+{
+    return filter_init_(hdr, str, 0, reader, reader_data);
 }
 filter_t *filter_init(bcf_hdr_t *hdr, const char *str)
 {
-    return filter_init_(hdr, str, 1);
+    return filter_init_(hdr, str, 1, NULL, NULL);
 }
 
 void filter_destroy(filter_t *filter)
@@ -4471,12 +4621,15 @@ void filter_destroy(filter_t *filter)
     free(filter->used_tag);
     free(filter->cached_GT.buf);
     free(filter->cached_GT.mask);
+    free(filter->cached_site.AC);
+    free(filter->cached_site.AF);
     free(filter->filters);
     free(filter->flt_stack);
     free(filter->str);
     free(filter->tmpi);
     free(filter->tmpf);
     free(filter->tmps.s);
+    free(filter->sample_mask);
     free(filter);
 }
 
@@ -4689,11 +4842,19 @@ const double *filter_get_doubles(filter_t *filter, int *nval, int *nval1)
 
 void filter_set_samples(filter_t *filter, const uint8_t *samples)
 {
+    filter->sample_mask_set = 0;
+    if ( !filter->nsamples ) return;
+
     int i,j;
     for (i=0; i<filter->nfilters; i++)
     {
         if ( !filter->filters[i].nsamples ) continue;
         for (j=0; j<filter->filters[i].nsamples; j++) filter->filters[i].usmpl[j] = samples[j];
+    }
+    for (i=0; i<filter->nsamples; i++)
+    {
+        filter->sample_mask[i] = samples[i];
+        if ( samples[i] ) filter->sample_mask_set++;
     }
 }
 

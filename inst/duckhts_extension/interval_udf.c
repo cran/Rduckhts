@@ -35,9 +35,9 @@ DUCKDB_EXTENSION_EXTERN
 #include <htslib/tbx.h>
 
 #include "include/bed_line.h"
-#include "include/hts_io_tuning.h"
+#include "include/hts_file_access.h"
+#include "include/duckhts_errors.h"
 
-#define INTERVAL_BATCH_SIZE 2048
 
 enum {
     BED_COL_CHROM = 0,
@@ -54,6 +54,10 @@ enum {
     BED_COL_BLOCK_STARTS,
     BED_COL_EXTRA,
     BED_COL_COUNT,
+    /* Columns chrom through blockStarts are BED fields 0 to 11 in file order;
+     * extra starts at field 12. A row needs chrom, start and end. */
+    BED_SPLIT_FIELDS = BED_COL_EXTRA + 1,
+    BED_REQUIRED_FIELDS = 3,
     BED_COL_ERROR = BED_COL_COUNT,
     BED_COL_LINE_NUMBER,
     BED_COL_RAW_LINE,
@@ -87,6 +91,7 @@ enum {
 
 typedef struct {
     char *file_path;
+    duckhts_file_access_t *access;
     char *index_path;
     char *region;
     int scan_sequential;
@@ -115,6 +120,12 @@ typedef struct bed_init_data {
     int64_t line_number;
     idx_t *column_ids;
     idx_t n_projected_cols;
+    /* Fields to split from each line: enough for the projected columns and
+     * for the required-field check. */
+    int split_fields;
+    const char *field_starts[BED_SPLIT_FIELDS];
+    int field_lens[BED_SPLIT_FIELDS];
+    int field_count;
     int count_only;
     uint64_t count_remaining;
 } bed_init_data_t;
@@ -126,6 +137,7 @@ typedef enum {
 
 typedef struct {
     char *fasta_path;
+    duckhts_file_access_t *access;
     char *index_path;
     char *gzi_path;
     char *bed_path;
@@ -145,6 +157,7 @@ typedef struct {
     hts_itr_t *bed_itr;
     kstring_t bed_line;
     bool bed_finished;
+    uint64_t bed_line_number;
 
     int region_tid;
     hts_pos_t region_beg;
@@ -183,31 +196,6 @@ static int bed_parse_scan_mode(const char *mode, int *scan_sequential) {
     return 0;
 }
 
-static int count_tab_fields(const char *s) {
-    if (!s || !*s) return 0;
-    int n = 1;
-    while (*s) {
-        if (*s == '\t') n++;
-        s++;
-    }
-    return n;
-}
-
-static const char *get_extra_span(const char *s, int start_field, int *len) {
-    int cur = 0;
-    const char *p = s;
-    while (*p) {
-        if (cur == start_field) {
-            *len = (int)strlen(p);
-            return p;
-        }
-        if (*p == '\t') cur++;
-        p++;
-    }
-    *len = 0;
-    return NULL;
-}
-
 static int bed_try_get_index_row_count(tbx_t *tbx, uint64_t *out_total) {
     if (!tbx || !tbx->idx || !out_total) return 0;
 
@@ -232,6 +220,7 @@ static void destroy_bed_bind(void *data) {
     bed_bind_data_t *bind = (bed_bind_data_t *)data;
     if (!bind) return;
     if (bind->file_path) duckdb_free(bind->file_path);
+    duckhts_file_access_destroy(bind->access);
     if (bind->index_path) duckdb_free(bind->index_path);
     if (bind->region) duckdb_free(bind->region);
     duckdb_free(bind);
@@ -352,11 +341,20 @@ static void read_bed_bind(duckdb_bind_info info) {
         return;
     }
 
-    htsFile *fp = hts_open(file_path, "r");
+    duckhts_file_access_t *access = NULL;
+    if (!duckhts_file_access_bind(info, "read_bed", &access)) {
+        duckdb_free(file_path);
+        if (region) duckdb_free(region);
+        if (index_path) duckdb_free(index_path);
+        return;
+    }
+    htsFile *fp = duckhts_file_access_open(access, file_path, DUCKHTS_HTS_IO_PROFILE_METADATA);
     if (!fp) {
-        char err[512];
-        snprintf(err, sizeof(err), "read_bed: failed to open file: %s", file_path);
+        char err[1024];
+        snprintf(err, sizeof(err), "read_bed: failed to open file: %s%s", file_path,
+                 duckhts_file_access_reason(access, file_path));
         duckdb_bind_set_error(info, err);
+        duckhts_file_access_destroy(access);
         duckdb_free(file_path);
         if (region) duckdb_free(region);
         if (index_path) duckdb_free(index_path);
@@ -365,9 +363,10 @@ static void read_bed_bind(duckdb_bind_info info) {
     hts_close(fp);
 
     if (region) {
-        tbx_t *tbx = tbx_index_load3(file_path, index_path, HTS_IDX_SILENT_FAIL);
+        tbx_t *tbx = duckhts_file_access_tbx_index_load(access, file_path, index_path, HTS_IDX_SILENT_FAIL);
         if (!tbx) {
             duckdb_bind_set_error(info, "read_bed: region queries require a tabix index");
+            duckhts_file_access_destroy(access);
             duckdb_free(file_path);
             duckdb_free(region);
             if (index_path) duckdb_free(index_path);
@@ -381,12 +380,14 @@ static void read_bed_bind(duckdb_bind_info info) {
     bed_bind_data_t *bind = (bed_bind_data_t *)duckdb_malloc(sizeof(bed_bind_data_t));
     memset(bind, 0, sizeof(*bind));
     bind->file_path = file_path;
+    bind->access = access;
     bind->index_path = index_path;
     bind->region = region;
     bind->scan_sequential = scan_sequential;
     bind->error_policy = error_policy;
     if (!region && !bind->scan_sequential && error_policy == BED_ERROR_POLICY_ERROR) {
-        tbx_t *tbx_stats = tbx_index_load3(file_path, index_path, HTS_IDX_SILENT_FAIL);
+        tbx_t *tbx_stats =
+            duckhts_file_access_tbx_index_load(access, file_path, index_path, HTS_IDX_SILENT_FAIL);
         if (tbx_stats) {
             bind->index_row_count_valid =
                 bed_try_get_index_row_count(tbx_stats, &bind->index_row_count);
@@ -411,10 +412,15 @@ static void read_bed_init(duckdb_init_info info) {
         ? read_bed_rows_error : read_bed_rows_tolerant;
 
     init->n_projected_cols = duckdb_init_get_column_count(info);
+    init->split_fields = BED_REQUIRED_FIELDS;
     if (init->n_projected_cols > 0) {
         init->column_ids = (idx_t *)duckdb_malloc(sizeof(idx_t) * init->n_projected_cols);
         for (idx_t i = 0; i < init->n_projected_cols; i++) {
-            init->column_ids[i] = duckdb_init_get_column_index(info, i);
+            idx_t column = duckdb_init_get_column_index(info, i);
+            init->column_ids[i] = column;
+            if (column < BED_COL_COUNT && (int)column >= init->split_fields) {
+                init->split_fields = (int)column + 1;
+            }
         }
     }
 
@@ -426,19 +432,21 @@ static void read_bed_init(duckdb_init_info info) {
         return;
     }
 
-    init->fp = hts_open(bind->file_path, "r");
+    init->fp = duckhts_file_access_open(bind->access, bind->file_path,
+                                        bind->region ? DUCKHTS_HTS_IO_PROFILE_INDEXED_REGION
+                                                     : DUCKHTS_HTS_IO_PROFILE_STREAMING);
     if (!init->fp) {
-        duckdb_init_set_error(info, "read_bed: failed to open file during init");
+        char err[640];
+        snprintf(err, sizeof(err), "read_bed: failed to open file during init%s",
+                 duckhts_file_access_reason(bind->access, bind->file_path));
+        duckdb_init_set_error(info, err);
         destroy_bed_init(init);
         return;
     }
-    duckhts_apply_remote_hts_tuning(init->fp, bind->file_path,
-                                    bind->region
-                                        ? DUCKHTS_HTS_IO_PROFILE_INDEXED_REGION
-                                        : DUCKHTS_HTS_IO_PROFILE_STREAMING);
 
     if (bind->region) {
-        init->tbx = tbx_index_load3(bind->file_path, bind->index_path, HTS_IDX_SILENT_FAIL);
+        init->tbx = duckhts_file_access_tbx_index_load(bind->access, bind->file_path, bind->index_path,
+                                                       HTS_IDX_SILENT_FAIL);
         if (!init->tbx) {
             duckdb_init_set_error(info, "read_bed: failed to load tabix index");
             destroy_bed_init(init);
@@ -454,26 +462,44 @@ static void read_bed_init(duckdb_init_info info) {
     duckdb_init_set_init_data(info, init, destroy_bed_init);
 }
 
-static inline int next_bed_line(bed_init_data_t *init, bool report) {
+static inline int next_bed_line(duckdb_function_info info, bed_init_data_t *init) {
     while (!init->finished) {
         int ret = init->itr ? tbx_itr_next(init->fp, init->tbx, init->itr, &init->line)
                             : hts_getline(init->fp, '\n', &init->line);
         if (ret < 0) {
             init->finished = true;
+            if (ret < -1) {
+                bed_bind_data_t *bind = duckdb_function_get_bind_data(info);
+                duckhts_scan_errorf(info,
+                                    "read_bed: failed to read '%s' after %s %lld (htslib status %d)",
+                                    bind->file_path, init->itr ? "region record" : "line",
+                                    (long long)init->line_number, ret);
+                return ret;
+            }
             return 0;
         }
-        if (report) init->line_number++;
+        init->line_number++;
         if (init->line.l == 0 || duckhts_bed_line_is_meta(init->line.s)) continue;
+        init->field_count = duckhts_bed_line_split(init->line.s, init->split_fields,
+                                                   init->field_starts, init->field_lens);
         return 1;
     }
     return 0;
 }
 
+/* Writes one BED column of the current line from its split fields. A column
+ * whose field is absent or empty is NULL. */
 static inline void bed_write_field(bed_init_data_t *init, duckdb_vector vector,
                                    idx_t row, int logical_col) {
     int len = 0;
     const char *field = NULL;
     int64_t ival = 0;
+    if (logical_col >= 0 && logical_col < init->field_count) {
+        field = init->field_starts[logical_col];
+        /* extra is the rest of the line, tabs included. */
+        len = logical_col == BED_COL_EXTRA ? (int)strlen(field)
+                                           : init->field_lens[logical_col];
+    }
     switch (logical_col) {
         case BED_COL_CHROM:
         case BED_COL_NAME:
@@ -482,8 +508,8 @@ static inline void bed_write_field(bed_init_data_t *init, duckdb_vector vector,
         case BED_COL_ITEM_RGB:
         case BED_COL_BLOCK_SIZES:
         case BED_COL_BLOCK_STARTS:
-            field = duckhts_bed_line_field(init->line.s, logical_col, &len);
-            if (!field || len == 0) {
+        case BED_COL_EXTRA:
+            if (len == 0) {
                 set_null(vector, row);
             } else {
                 duckdb_vector_assign_string_element_len(vector, row, field, len);
@@ -494,27 +520,11 @@ static inline void bed_write_field(bed_init_data_t *init, duckdb_vector vector,
         case BED_COL_THICK_START:
         case BED_COL_THICK_END:
         case BED_COL_BLOCK_COUNT:
-            field = duckhts_bed_line_field(
-                init->line.s,
-                logical_col == BED_COL_START ? 1 :
-                logical_col == BED_COL_END ? 2 :
-                logical_col == BED_COL_THICK_START ? 6 :
-                logical_col == BED_COL_THICK_END ? 7 : 9,
-                &len
-            );
-            if (!field || len == 0 || !duckhts_bed_parse_int64_span(field, len, &ival)) {
+            if (len == 0 || !duckhts_bed_parse_int64_span(field, len, &ival)) {
                 set_null(vector, row);
             } else {
                 int64_t *data = (int64_t *)duckdb_vector_get_data(vector);
                 data[row] = ival;
-            }
-            break;
-        case BED_COL_EXTRA:
-            field = get_extra_span(init->line.s, 12, &len);
-            if (!field || len == 0) {
-                set_null(vector, row);
-            } else {
-                duckdb_vector_assign_string_element_len(vector, row, field, len);
             }
             break;
         default:
@@ -526,80 +536,31 @@ static inline void bed_write_field(bed_init_data_t *init, duckdb_vector vector,
 static void read_bed_rows_error(duckdb_function_info info, duckdb_data_chunk output,
                                 bed_init_data_t *init, duckdb_vector *vectors, idx_t col_count) {
     idx_t row_count = 0;
-    while (row_count < INTERVAL_BATCH_SIZE && next_bed_line(init, false)) {
-        if (count_tab_fields(init->line.s) < 3) {
+    const idx_t vector_size = duckdb_vector_size();
+    int status = 0;
+    while (row_count < vector_size && (status = next_bed_line(info, init)) > 0) {
+        if (init->field_count < BED_REQUIRED_FIELDS) {
             duckdb_function_set_error(info, bed_short_line_error);
             init->finished = true;
             duckdb_data_chunk_set_size(output, 0);
             return;
         }
         for (idx_t c = 0; c < col_count; c++) {
-            int logical_col = (int)init->column_ids[c];
-            int len = 0;
-            const char *field = NULL;
-            int64_t ival = 0;
-            switch (logical_col) {
-                case BED_COL_CHROM:
-                case BED_COL_NAME:
-                case BED_COL_SCORE:
-                case BED_COL_STRAND:
-                case BED_COL_ITEM_RGB:
-                case BED_COL_BLOCK_SIZES:
-                case BED_COL_BLOCK_STARTS:
-                    field = duckhts_bed_line_field(init->line.s, logical_col, &len);
-                    if (!field || len == 0) {
-                        set_null(vectors[c], row_count);
-                    } else {
-                        duckdb_vector_assign_string_element_len(vectors[c], row_count, field, len);
-                    }
-                    break;
-                case BED_COL_START:
-                case BED_COL_END:
-                case BED_COL_THICK_START:
-                case BED_COL_THICK_END:
-                case BED_COL_BLOCK_COUNT:
-                    field = duckhts_bed_line_field(
-                        init->line.s,
-                        logical_col == BED_COL_START ? 1 :
-                        logical_col == BED_COL_END ? 2 :
-                        logical_col == BED_COL_THICK_START ? 6 :
-                        logical_col == BED_COL_THICK_END ? 7 : 9,
-                        &len
-                    );
-                    if (!field || len == 0) {
-                        set_null(vectors[c], row_count);
-                    } else if (!duckhts_bed_parse_int64_span(field, len, &ival)) {
-                        set_null(vectors[c], row_count);
-                    } else {
-                        int64_t *data = (int64_t *)duckdb_vector_get_data(vectors[c]);
-                        data[row_count] = ival;
-                    }
-                    break;
-                case BED_COL_EXTRA:
-                    field = get_extra_span(init->line.s, 12, &len);
-                    if (!field || len == 0) {
-                        set_null(vectors[c], row_count);
-                    } else {
-                        duckdb_vector_assign_string_element_len(vectors[c], row_count, field, len);
-                    }
-                    break;
-                default:
-                    set_null(vectors[c], row_count);
-                    break;
-            }
+            bed_write_field(init, vectors[c], row_count, (int)init->column_ids[c]);
         }
         row_count++;
     }
-    duckdb_data_chunk_set_size(output, row_count);
+    duckdb_data_chunk_set_size(output, status < 0 ? 0 : row_count);
 }
 
 static void read_bed_rows_tolerant(duckdb_function_info info, duckdb_data_chunk output,
                                    bed_init_data_t *init, duckdb_vector *vectors, idx_t col_count) {
-    (void)info;
     const bool report = init->error_policy == BED_ERROR_POLICY_REPORT;
     idx_t row_count = 0;
-    while (row_count < INTERVAL_BATCH_SIZE && next_bed_line(init, report)) {
-        if (count_tab_fields(init->line.s) < 3) {
+    const idx_t vector_size = duckdb_vector_size();
+    int status = 0;
+    while (row_count < vector_size && (status = next_bed_line(info, init)) > 0) {
+        if (init->field_count < BED_REQUIRED_FIELDS) {
             if (!report) continue;
             for (idx_t c = 0; c < col_count; c++) {
                 int logical_col = (int)init->column_ids[c];
@@ -631,7 +592,7 @@ static void read_bed_rows_tolerant(duckdb_function_info info, duckdb_data_chunk 
         }
         row_count++;
     }
-    duckdb_data_chunk_set_size(output, row_count);
+    duckdb_data_chunk_set_size(output, status < 0 ? 0 : row_count);
 }
 
 static void read_bed_scan(duckdb_function_info info, duckdb_data_chunk output) {
@@ -666,6 +627,7 @@ static void destroy_fasta_nuc_bind(void *data) {
     fasta_nuc_bind_data_t *bind = (fasta_nuc_bind_data_t *)data;
     if (!bind) return;
     if (bind->fasta_path) duckdb_free(bind->fasta_path);
+    duckhts_file_access_destroy(bind->access);
     if (bind->index_path) duckdb_free(bind->index_path);
     if (bind->gzi_path) duckdb_free(bind->gzi_path);
     if (bind->bed_path) duckdb_free(bind->bed_path);
@@ -772,9 +734,20 @@ static void fasta_nuc_bind(duckdb_bind_info info) {
     if (include_seq_val && !duckdb_is_null_value(include_seq_val)) include_seq = duckdb_get_bool(include_seq_val);
     if (include_seq_val) duckdb_destroy_value(&include_seq_val);
 
-    faidx_t *fai = fai_load3_format(fasta_path, index_path, gzi_path, 0, FAI_FASTA);
+    duckhts_file_access_t *access = NULL;
+    faidx_t *fai = NULL;
+    if (duckhts_file_access_bind(info, "fasta_nuc", &access)) {
+        fai = duckhts_file_access_fai_load(access, fasta_path, index_path, gzi_path, 0, FAI_FASTA,
+                                           DUCKHTS_HTS_IO_PROFILE_METADATA);
+        if (!fai) {
+            char err[1024];
+            snprintf(err, sizeof(err), "fasta_nuc: failed to open FASTA index%s",
+                     duckhts_file_access_fasta_reason(access, fasta_path, index_path, gzi_path));
+            duckdb_bind_set_error(info, err);
+        }
+    }
     if (!fai) {
-        duckdb_bind_set_error(info, "fasta_nuc: failed to open FASTA index");
+        duckhts_file_access_destroy(access);
         duckdb_free(fasta_path);
         if (bed_path) duckdb_free(bed_path);
         if (region) duckdb_free(region);
@@ -789,6 +762,7 @@ static void fasta_nuc_bind(duckdb_bind_info info) {
 
     fasta_nuc_bind_data_t *bind = (fasta_nuc_bind_data_t *)duckdb_malloc(sizeof(fasta_nuc_bind_data_t));
     bind->fasta_path = fasta_path;
+    bind->access = access;
     bind->index_path = index_path;
     bind->gzi_path = gzi_path;
     bind->bed_path = bed_path;
@@ -820,15 +794,14 @@ static void fasta_nuc_init(duckdb_init_info info) {
     fasta_nuc_init_data_t *init = (fasta_nuc_init_data_t *)duckdb_malloc(sizeof(fasta_nuc_init_data_t));
     memset(init, 0, sizeof(*init));
     init->bind = bind;
-    init->fai = fai_load3_format(bind->fasta_path, bind->index_path,
-                                 bind->gzi_path, 0, FAI_FASTA);
+    init->fai = duckhts_file_access_fai_load(bind->access, bind->fasta_path, bind->index_path,
+                                             bind->gzi_path, 0, FAI_FASTA,
+                                             DUCKHTS_HTS_IO_PROFILE_INDEXED_REGION);
     if (!init->fai) {
         duckdb_init_set_error(info, "fasta_nuc: failed to load FASTA index");
         destroy_fasta_nuc_init(init);
         return;
     }
-    duckhts_apply_remote_faidx_tuning(init->fai, bind->fasta_path,
-                                      DUCKHTS_HTS_IO_PROFILE_INDEXED_REGION);
     if (!init_fasta_region(init, bind->region)) {
         duckdb_init_set_error(info, "fasta_nuc: invalid FASTA region");
         destroy_fasta_nuc_init(init);
@@ -836,18 +809,20 @@ static void fasta_nuc_init(duckdb_init_info info) {
     }
 
     if (bind->mode == FASTA_NUC_MODE_BED) {
-        init->bed_fp = hts_open(bind->bed_path, "r");
+        init->bed_fp = duckhts_file_access_open(bind->access, bind->bed_path,
+                                                bind->region ? DUCKHTS_HTS_IO_PROFILE_INDEXED_REGION
+                                                             : DUCKHTS_HTS_IO_PROFILE_STREAMING);
         if (!init->bed_fp) {
-            duckdb_init_set_error(info, "fasta_nuc: failed to open BED file");
+            char err[640];
+            snprintf(err, sizeof(err), "fasta_nuc: failed to open BED file%s",
+                     duckhts_file_access_reason(bind->access, bind->bed_path));
+            duckdb_init_set_error(info, err);
             destroy_fasta_nuc_init(init);
             return;
         }
-        duckhts_apply_remote_hts_tuning(init->bed_fp, bind->bed_path,
-                                        bind->region
-                                            ? DUCKHTS_HTS_IO_PROFILE_INDEXED_REGION
-                                            : DUCKHTS_HTS_IO_PROFILE_STREAMING);
         if (bind->region) {
-            init->bed_tbx = tbx_index_load3(bind->bed_path, bind->bed_index_path, HTS_IDX_SILENT_FAIL);
+            init->bed_tbx = duckhts_file_access_tbx_index_load(bind->access, bind->bed_path,
+                                                               bind->bed_index_path, HTS_IDX_SILENT_FAIL);
             if (init->bed_tbx) {
                 init->bed_itr = tbx_itr_querys(init->bed_tbx, bind->region);
                 if (!init->bed_itr) {
@@ -865,8 +840,12 @@ static void fasta_nuc_init(duckdb_init_info info) {
         } else {
             init->current_tid = 0;
             init->next_bin_start = 0;
-            const char *seqname = faidx_iseq(init->fai, 0);
-            init->current_seq_end_exclusive = faidx_seq_len64(init->fai, seqname);
+            if (faidx_nseq(init->fai) == 0) {
+                init->done = true;
+            } else {
+                const char *seqname = faidx_iseq(init->fai, 0);
+                init->current_seq_end_exclusive = faidx_seq_len64(init->fai, seqname);
+            }
         }
     }
 
@@ -972,14 +951,24 @@ static bool bed_overlap_region(const fasta_nuc_init_data_t *init, const char *ch
     return end > (int64_t)init->region_beg && start < (int64_t)init->region_end;
 }
 
-static int next_fasta_nuc_bed_interval(fasta_nuc_init_data_t *init, const char **chrom, int64_t *start, int64_t *end) {
+/* Return 1 for an interval, 0 for EOF, and -1 after setting an error. */
+static int next_fasta_nuc_bed_interval(duckdb_function_info info, fasta_nuc_init_data_t *init,
+                                      const char **chrom, int64_t *start, int64_t *end) {
     while (!init->bed_finished) {
         int ret = init->bed_itr ? tbx_itr_next(init->bed_fp, init->bed_tbx, init->bed_itr, &init->bed_line)
                                 : hts_getline(init->bed_fp, '\n', &init->bed_line);
         if (ret < 0) {
             init->bed_finished = true;
+            if (ret < -1) {
+                duckhts_scan_errorf(info,
+                                    "fasta_nuc: failed to read BED '%s' after %s %llu (htslib status %d)",
+                                    init->bind->bed_path, init->bed_itr ? "region record" : "line",
+                                    (unsigned long long)init->bed_line_number, ret);
+                return -1;
+            }
             return 0;
         }
+        init->bed_line_number++;
         if (init->bed_line.l == 0 || duckhts_bed_line_is_meta(init->bed_line.s)) continue;
         int len0 = 0, len1 = 0, len2 = 0;
         const char *f0 = duckhts_bed_line_field(init->bed_line.s, 0, &len0);
@@ -992,7 +981,13 @@ static int next_fasta_nuc_bed_interval(fasta_nuc_init_data_t *init, const char *
             continue;
         }
         char *chrom_buf = (char *)malloc((size_t)len0 + 1);
-        if (!chrom_buf) return 0;
+        if (!chrom_buf) {
+            duckhts_scan_errorf(info,
+                                "fasta_nuc: out of memory copying chromosome from BED '%s' at %s %llu",
+                                init->bind->bed_path, init->bed_itr ? "region record" : "line",
+                                (unsigned long long)init->bed_line_number);
+            return -1;
+        }
         memcpy(chrom_buf, f0, (size_t)len0);
         chrom_buf[len0] = '\0';
         if (!bed_overlap_region(init, chrom_buf, s, e)) {
@@ -1065,12 +1060,18 @@ static void fasta_nuc_scan(duckdb_function_info info, duckdb_data_chunk output) 
         vectors[c] = duckdb_data_chunk_get_vector(output, c);
     }
 
-    while (row_count < INTERVAL_BATCH_SIZE) {
+    const idx_t vector_size = duckdb_vector_size();
+    while (row_count < vector_size) {
         const char *chrom = NULL;
         int64_t start = 0, end = 0;
         int have_interval = init->bind->mode == FASTA_NUC_MODE_BED
-            ? next_fasta_nuc_bed_interval(init, &chrom, &start, &end)
+            ? next_fasta_nuc_bed_interval(info, init, &chrom, &start, &end)
             : next_fasta_nuc_bin_interval(init, &chrom, &start, &end);
+        if (have_interval < 0) {
+            init->done = true;
+            duckdb_data_chunk_set_size(output, 0);
+            return;
+        }
         if (!have_interval) break;
 
         hts_pos_t seq_len = (hts_pos_t)(end - start);

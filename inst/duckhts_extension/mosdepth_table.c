@@ -41,8 +41,9 @@ DUCKDB_EXTENSION_EXTERN
 #include <htslib/tbx.h>
 
 #include "include/bed_line.h"
-#include "include/hts_io_tuning.h"
+#include "include/hts_file_access.h"
 #include "include/duckhts_output_file.h"
+#include "include/duckhts_bind_params.h"
 
 #define MOSDEPTH_DEFAULT_PRECISION 2
 #define MOSDEPTH_MAX_COVERAGE 400000
@@ -104,12 +105,14 @@ typedef struct {
 typedef struct {
     uint64_t *counts;
     size_t len;
+    size_t used;
     uint64_t n;
 } mosdepth_count_stat_t;
 
 typedef struct {
     char *prefix;
     char *path;
+    duckhts_file_access_t *access;
     char *chrom;
     char *by;
     char *fasta;
@@ -227,6 +230,7 @@ static void count_stat_destroy(mosdepth_count_stat_t *stat) {
     free(stat->counts);
     stat->counts = NULL;
     stat->len = 0;
+    stat->used = 0;
     stat->n = 0;
 }
 
@@ -235,7 +239,8 @@ static void count_stat_clear(mosdepth_count_stat_t *stat) {
         if (stat) stat->n = 0;
         return;
     }
-    memset(stat->counts, 0, stat->len * sizeof(uint64_t));
+    memset(stat->counts, 0, stat->used * sizeof(uint64_t));
+    stat->used = 0;
     stat->n = 0;
 }
 
@@ -244,6 +249,7 @@ static inline void count_stat_add(mosdepth_count_stat_t *stat, uint32_t depth) {
     if (!stat || !stat->counts || stat->len == 0) return;
     idx = (size_t)depth;
     if (idx >= stat->len) idx = stat->len - 1;
+    if (idx >= stat->used) stat->used = idx + 1;
     stat->counts[idx] += 1;
     stat->n += 1;
 }
@@ -254,7 +260,7 @@ static uint32_t count_stat_median(const mosdepth_count_stat_t *stat) {
 
     if (!stat || !stat->counts || stat->len == 0 || stat->n == 0) return 0;
     stop_n = (uint64_t)(0.5 + (double)stat->n * 0.5);
-    for (size_t i = 0; i < stat->len; i++) {
+    for (size_t i = 0; i < stat->used; i++) {
         cum += stat->counts[i];
         if (cum >= stop_n) return (uint32_t)i;
     }
@@ -935,16 +941,17 @@ static int region_list_append(mosdepth_region_list_t *list,
     return 0;
 }
 
-static int parse_bed_regions(const char *path, sam_hdr_t *hdr,
+static int parse_bed_regions(const duckhts_file_access_t *access, const char *path, sam_hdr_t *hdr,
                              mosdepth_region_list_t *per_tid,
                              char *err, size_t errlen) {
     htsFile *fp = NULL;
     kstring_t line = {0, 0, NULL};
     int rc = -1;
 
-    fp = hts_open(path, "r");
+    fp = duckhts_file_access_open(access, path, DUCKHTS_HTS_IO_PROFILE_METADATA);
     if (!fp) {
-        snprintf(err, errlen, "duckhts_mosdepth: failed to open BED file '%s'", path);
+        snprintf(err, errlen, "duckhts_mosdepth: failed to open BED file '%s'%s", path,
+                 duckhts_file_access_reason(access, path));
         goto cleanup;
     }
 
@@ -1030,9 +1037,8 @@ static int ensure_output_available(const char *path, int overwrite, char *err, s
     return 0;
 }
 
-static int build_bed_csi(const char *path, int overwrite, duckhts_output_owner_t *owned,
+static int build_bed_csi(const char *path, const char *csi, int overwrite, duckhts_output_owner_t *owned,
                          char *err, size_t errlen) {
-    char *csi = NULL;
     char *stage = NULL;
     FILE *input = NULL;
     FILE *output = NULL;
@@ -1042,8 +1048,6 @@ static int build_bed_csi(const char *path, int overwrite, duckhts_output_owner_t
     size_t n;
 
     if (!path) return 0;
-    csi = append_csi_suffix(path);
-    if (!csi) goto no_memory;
     stage = duckdb_malloc(strlen(csi) + sizeof(".XXXXXX"));
     if (!stage) goto no_memory;
     sprintf(stage, "%s.XXXXXX", csi);
@@ -1051,10 +1055,12 @@ static int build_bed_csi(const char *path, int overwrite, duckhts_output_owner_t
     if (fd < 0) goto failure;
     duckhts_output_close_fd(fd);
     fd = -1;
+    /* duckhts-file-access: allow indexes a BED file this function wrote */
     if (tbx_index_build3(path, stage, MOSDEPTH_CSI_MIN_SHIFT, 1, &tbx_conf_bed) != 0) {
         snprintf(err, errlen, "duckhts_mosdepth: failed to build CSI index for '%s'", path);
         goto cleanup;
     }
+    /* duckhts-file-access: allow duckhts_mosdepth reads back the CSI index it built */
     input = fopen(stage, "rb");
     if (!input) goto failure;
     fd = duckhts_output_open(csi, overwrite, owned);
@@ -1088,7 +1094,6 @@ cleanup:
         remove(stage);
         duckdb_free(stage);
     }
-    if (csi) duckdb_free(csi);
     return rc;
 }
 
@@ -1421,14 +1426,12 @@ static void *mosdepth_parallel_worker(void *arg) {
     kstring_t line = {0, 0, NULL};
 
     /* Each worker opens its own BAM file handle for independent I/O */
-    fp = sam_open(bind->path, "r");
+    fp = duckhts_file_access_open(bind->access, bind->path, DUCKHTS_HTS_IO_PROFILE_STREAMING);
     if (!fp) {
         mosdepth_parallel_set_error(ctx, "duckhts_mosdepth: worker failed to open alignment file");
         goto worker_done;
     }
-    duckhts_apply_remote_hts_tuning(fp, bind->path,
-                                    DUCKHTS_HTS_IO_PROFILE_STREAMING);
-    if (bind->fasta && hts_set_opt(fp, CRAM_OPT_REFERENCE, bind->fasta) < 0) {
+    if (bind->fasta && duckhts_file_access_set_cram_reference(bind->access, fp, bind->fasta) < 0) {
         mosdepth_parallel_set_error(ctx, "duckhts_mosdepth: worker failed to set CRAM reference");
         goto worker_done;
     }
@@ -1441,7 +1444,7 @@ static void *mosdepth_parallel_worker(void *arg) {
         mosdepth_parallel_set_error(ctx, "duckhts_mosdepth: worker failed to read header");
         goto worker_done;
     }
-    idx = sam_index_load3(fp, bind->path, bind->index_path,
+    idx = duckhts_file_access_sam_index_load(bind->access, fp, bind->path, bind->index_path,
                           HTS_IDX_SILENT_FAIL |
                               duckhts_index_save_remote_flag(bind->path, bind->index_path));
     if (!idx) {
@@ -1795,15 +1798,6 @@ typedef struct {
     duckhts_output_owner_t per_base_csi, regions_csi, quantized_csi, thresholds_csi;
 } mosdepth_output_ownership_t;
 
-static void cleanup_owned_csi(const char *path, duckhts_output_owner_t owned) {
-    char *csi;
-    if (!path || !owned.opened) return;
-    csi = append_csi_suffix(path);
-    if (!csi) return;
-    duckhts_output_cleanup(csi, owned);
-    duckdb_free(csi);
-}
-
 static int run_duckhts_mosdepth(mosdepth_bind_t *bind, char *err, size_t errlen) {
     samFile *fp = NULL;
     sam_hdr_t *hdr = NULL;
@@ -1836,14 +1830,13 @@ static int run_duckhts_mosdepth(mosdepth_bind_t *bind, char *err, size_t errlen)
     stat_clear(&total_stat);
     stat_clear(&total_region_stat);
 
-    fp = sam_open(bind->path, "r");
+    fp = duckhts_file_access_open(bind->access, bind->path, DUCKHTS_HTS_IO_PROFILE_STREAMING);
     if (!fp) {
-        snprintf(err, errlen, "duckhts_mosdepth: failed to open alignment file '%s'", bind->path);
+        snprintf(err, errlen, "duckhts_mosdepth: failed to open alignment file '%s'%s", bind->path,
+                 duckhts_file_access_reason(bind->access, bind->path));
         goto cleanup;
     }
-    duckhts_apply_remote_hts_tuning(fp, bind->path,
-                                    DUCKHTS_HTS_IO_PROFILE_STREAMING);
-    if (bind->fasta && hts_set_opt(fp, CRAM_OPT_REFERENCE, bind->fasta) < 0) {
+    if (bind->fasta && duckhts_file_access_set_cram_reference(bind->access, fp, bind->fasta) < 0) {
         snprintf(err, errlen, "duckhts_mosdepth: failed to set CRAM reference '%s'", bind->fasta);
         goto cleanup;
     }
@@ -1862,7 +1855,7 @@ static int run_duckhts_mosdepth(mosdepth_bind_t *bind, char *err, size_t errlen)
         }
         goto cleanup;
     }
-    idx = sam_index_load3(fp, bind->path, bind->index_path,
+    idx = duckhts_file_access_sam_index_load(bind->access, fp, bind->path, bind->index_path,
                           HTS_IDX_SILENT_FAIL |
                               duckhts_index_save_remote_flag(bind->path, bind->index_path));
     if (!idx) {
@@ -1896,7 +1889,7 @@ static int run_duckhts_mosdepth(mosdepth_bind_t *bind, char *err, size_t errlen)
                 snprintf(err, errlen, "duckhts_mosdepth: out of memory");
                 goto cleanup;
             }
-            if (parse_bed_regions(bind->by, hdr, region_lists, err, errlen) != 0) {
+            if (parse_bed_regions(bind->access, bind->by, hdr, region_lists, err, errlen) != 0) {
                 goto cleanup;
             }
         }
@@ -2006,6 +1999,7 @@ static int run_duckhts_mosdepth(mosdepth_bind_t *bind, char *err, size_t errlen)
         khash_t(mdmate) *seen = NULL;
         int saw_record = 0;
         int iter_rc = -1;
+        int contig_rc = -1;
         mosdepth_dist_t chrom_global_dist = {0};
         mosdepth_dist_t chrom_region_dist = {0};
         mosdepth_stat_t chrom_stat;
@@ -2211,14 +2205,14 @@ static int run_duckhts_mosdepth(mosdepth_bind_t *bind, char *err, size_t errlen)
             }
         }
 
-        rc = 0;
+        contig_rc = 0;
 
 contig_cleanup:
         if (itr) hts_itr_destroy(itr);
         if (seen) seen_mates_destroy(seen);
         dist_destroy(&chrom_global_dist);
         dist_destroy(&chrom_region_dist);
-        if (rc != 0) goto cleanup;
+        if (contig_rc != 0) goto cleanup;
     }
 
     } /* end sequential else block */
@@ -2295,28 +2289,44 @@ cleanup:
     dist_destroy(&total_global_dist);
     dist_destroy(&total_region_dist);
 
-    if (rc == 0) {
-        if (bind->per_base_path && build_bed_csi(bind->per_base_path, bind->overwrite,
-                                                  &owned.per_base_csi, err, errlen) != 0) rc = -1;
-        if (rc == 0 && bind->regions_path && build_bed_csi(bind->regions_path, bind->overwrite,
-                                                            &owned.regions_csi, err, errlen) != 0) rc = -1;
-        if (rc == 0 && bind->quantized_path && build_bed_csi(bind->quantized_path, bind->overwrite,
-                                                              &owned.quantized_csi, err, errlen) != 0) rc = -1;
-        if (rc == 0 && bind->thresholds_path && build_bed_csi(bind->thresholds_path, bind->overwrite,
-                                                                &owned.thresholds_csi, err, errlen) != 0) rc = -1;
+    struct {
+        const char *path;
+        duckhts_output_owner_t *file;
+        duckhts_output_owner_t *index;
+        char *csi;
+    } outputs[] = {
+        {bind->summary_path, &owned.summary, NULL, NULL},
+        {bind->global_dist_path, &owned.global_dist, NULL, NULL},
+        {bind->region_dist_path, &owned.region_dist, NULL, NULL},
+        {bind->per_base_path, &owned.per_base, &owned.per_base_csi, NULL},
+        {bind->regions_path, &owned.regions, &owned.regions_csi, NULL},
+        {bind->quantized_path, &owned.quantized, &owned.quantized_csi, NULL},
+        {bind->thresholds_path, &owned.thresholds, &owned.thresholds_csi, NULL}
+    };
+    size_t n_outputs = sizeof(outputs) / sizeof(outputs[0]);
+    for (size_t i = 0; rc == 0 && i < n_outputs; i++) {
+        if (!outputs[i].path || !outputs[i].index) continue;
+        outputs[i].csi = append_csi_suffix(outputs[i].path);
+        if (!outputs[i].csi) {
+            snprintf(err, errlen, "duckhts_mosdepth: out of memory");
+            rc = -1;
+        } else if (build_bed_csi(duckhts_output_path(outputs[i].path, outputs[i].file),
+                                 outputs[i].csi, bind->overwrite, outputs[i].index, err, errlen) != 0) {
+            rc = -1;
+        }
     }
-    if (rc != 0) {
-        duckhts_output_cleanup(bind->summary_path, owned.summary);
-        duckhts_output_cleanup(bind->global_dist_path, owned.global_dist);
-        duckhts_output_cleanup(bind->region_dist_path, owned.region_dist);
-        duckhts_output_cleanup(bind->per_base_path, owned.per_base);
-        duckhts_output_cleanup(bind->regions_path, owned.regions);
-        duckhts_output_cleanup(bind->quantized_path, owned.quantized);
-        duckhts_output_cleanup(bind->thresholds_path, owned.thresholds);
-        cleanup_owned_csi(bind->per_base_path, owned.per_base_csi);
-        cleanup_owned_csi(bind->regions_path, owned.regions_csi);
-        cleanup_owned_csi(bind->quantized_path, owned.quantized_csi);
-        cleanup_owned_csi(bind->thresholds_path, owned.thresholds_csi);
+    /* Publish only after every writer and index builder has succeeded. */
+    for (size_t i = 0; i < n_outputs; i++) {
+        if (duckhts_output_finish(outputs[i].path, outputs[i].file, rc == 0) != 0) {
+            snprintf(err, errlen, "duckhts_mosdepth: failed to publish '%s': %s", outputs[i].path, strerror(errno));
+            rc = -1;
+        }
+        if (outputs[i].index &&
+            duckhts_output_finish(outputs[i].csi, outputs[i].index, rc == 0) != 0) {
+            snprintf(err, errlen, "duckhts_mosdepth: failed to publish CSI index: %s", strerror(errno));
+            rc = -1;
+        }
+        duckdb_free(outputs[i].csi);
     }
     return rc;
 }
@@ -2326,6 +2336,7 @@ static void destroy_mosdepth_bind(void *data) {
     if (!bind) return;
     if (bind->prefix) duckdb_free(bind->prefix);
     if (bind->path) duckdb_free(bind->path);
+    duckhts_file_access_destroy(bind->access);
     if (bind->chrom) duckdb_free(bind->chrom);
     if (bind->by) duckdb_free(bind->by);
     if (bind->fasta) duckdb_free(bind->fasta);
@@ -2360,10 +2371,12 @@ static void add_result_columns(duckdb_bind_info info) {
 }
 
 static void duckhts_mosdepth_bind(duckdb_bind_info info) {
+    if (!duckhts_file_access_bind_writer(info, "duckhts_mosdepth")) {
+        return;
+    }
     duckdb_value prefix_val = duckdb_bind_get_parameter(info, 0);
     duckdb_value path_val = duckdb_bind_get_parameter(info, 1);
     mosdepth_bind_t *bind = NULL;
-    duckdb_value val;
     char err[512];
 
     memset(err, 0, sizeof(err));
@@ -2396,123 +2409,50 @@ static void duckhts_mosdepth_bind(duckdb_bind_info info) {
     memset(bind, 0, sizeof(mosdepth_bind_t));
     bind->prefix = prefix;
     bind->path = path;
-    bind->threads = 2;
-    bind->processing_threads = 2;
-    bind->flag = 1796;
-    bind->include_flag = 0;
-    bind->mapq = 0;
-    bind->min_frag_len = -1;
-    bind->max_frag_len = -1;
-    bind->precision = MOSDEPTH_DEFAULT_PRECISION;
-    bind->fast_mode = 0;
-    bind->fragment_mode = 0;
-    bind->use_median = 0;
-    bind->no_per_base = 0;
-    bind->overwrite = 0;
-
-    val = duckdb_bind_get_named_parameter(info, "chrom");
-    if (val && !duckdb_is_null_value(val)) bind->chrom = duckdb_get_varchar(val);
-    if (val) duckdb_destroy_value(&val);
-
-    val = duckdb_bind_get_named_parameter(info, "by");
-    if (val && !duckdb_is_null_value(val)) bind->by = duckdb_get_varchar(val);
-    if (val) duckdb_destroy_value(&val);
-
-    val = duckdb_bind_get_named_parameter(info, "fasta");
-    if (val && !duckdb_is_null_value(val)) bind->fasta = duckdb_get_varchar(val);
-    if (val) duckdb_destroy_value(&val);
-
-    val = duckdb_bind_get_named_parameter(info, "read_groups");
-    if (val && !duckdb_is_null_value(val)) bind->read_groups = duckdb_get_varchar(val);
-    if (val) duckdb_destroy_value(&val);
-
-    val = duckdb_bind_get_named_parameter(info, "index_path");
-    if (val && !duckdb_is_null_value(val)) bind->index_path = duckdb_get_varchar(val);
-    if (val) duckdb_destroy_value(&val);
-
-    val = duckdb_bind_get_named_parameter(info, "threads");
-    if (val && !duckdb_is_null_value(val)) bind->threads = duckdb_get_int64(val);
-    if (val) duckdb_destroy_value(&val);
-
-    val = duckdb_bind_get_named_parameter(info, "processing_threads");
-    if (val && !duckdb_is_null_value(val)) bind->processing_threads = duckdb_get_int64(val);
-    if (val) duckdb_destroy_value(&val);
-
-    val = duckdb_bind_get_named_parameter(info, "flag");
-    if (val && !duckdb_is_null_value(val)) bind->flag = duckdb_get_int64(val);
-    if (val) duckdb_destroy_value(&val);
-
-    val = duckdb_bind_get_named_parameter(info, "include_flag");
-    if (val && !duckdb_is_null_value(val)) bind->include_flag = duckdb_get_int64(val);
-    if (val) duckdb_destroy_value(&val);
-
-    val = duckdb_bind_get_named_parameter(info, "mapq");
-    if (val && !duckdb_is_null_value(val)) bind->mapq = duckdb_get_int64(val);
-    if (val) duckdb_destroy_value(&val);
-
-    val = duckdb_bind_get_named_parameter(info, "min_frag_len");
-    if (val && !duckdb_is_null_value(val)) bind->min_frag_len = duckdb_get_int64(val);
-    if (val) duckdb_destroy_value(&val);
-
-    val = duckdb_bind_get_named_parameter(info, "max_frag_len");
-    if (val && !duckdb_is_null_value(val)) bind->max_frag_len = duckdb_get_int64(val);
-    if (val) duckdb_destroy_value(&val);
-
-    val = duckdb_bind_get_named_parameter(info, "precision_digits");
-    if (val && !duckdb_is_null_value(val)) bind->precision = duckdb_get_int64(val);
-    if (val) duckdb_destroy_value(&val);
-
-    val = duckdb_bind_get_named_parameter(info, "thresholds");
-    if (val && !duckdb_is_null_value(val)) {
-        char *thresholds = duckdb_get_varchar(val);
-        if (thresholds) {
-            if (parse_thresholds_string(thresholds, &bind->thresholds, err, sizeof(err)) != 0) {
-                duckdb_free(thresholds);
-                duckdb_destroy_value(&val);
-                destroy_mosdepth_bind(bind);
-                duckdb_bind_set_error(info, err);
-                return;
-            }
-            duckdb_free(thresholds);
-        }
+    if (!duckhts_file_access_bind(info, "duckhts_mosdepth", &bind->access)) {
+        destroy_mosdepth_bind(bind);
+        return;
     }
-    if (val) duckdb_destroy_value(&val);
+    char *thresholds = NULL;
+    char *quantize = NULL;
+    int read_ok = duckhts_bind_varchar(info, "chrom", &bind->chrom) &&
+                  duckhts_bind_varchar(info, "by", &bind->by) &&
+                  duckhts_bind_varchar(info, "fasta", &bind->fasta) &&
+                  duckhts_bind_varchar(info, "read_groups", &bind->read_groups) &&
+                  duckhts_bind_varchar(info, "index_path", &bind->index_path) &&
+                  duckhts_bind_varchar(info, "thresholds", &thresholds) &&
+                  duckhts_bind_varchar(info, "quantize", &quantize);
+    bind->threads = duckhts_bind_int64(info, "threads", 2);
+    bind->processing_threads = duckhts_bind_int64(info, "processing_threads", 2);
+    bind->flag = duckhts_bind_int64(info, "flag", 1796);
+    bind->include_flag = duckhts_bind_int64(info, "include_flag", 0);
+    bind->mapq = duckhts_bind_int64(info, "mapq", 0);
+    bind->min_frag_len = duckhts_bind_int64(info, "min_frag_len", -1);
+    bind->max_frag_len = duckhts_bind_int64(info, "max_frag_len", -1);
+    bind->precision = duckhts_bind_int64(info, "precision_digits", MOSDEPTH_DEFAULT_PRECISION);
+    bind->no_per_base = duckhts_bind_bool(info, "no_per_base", false);
+    bind->fast_mode = duckhts_bind_bool(info, "fast_mode", false);
+    bind->fragment_mode = duckhts_bind_bool(info, "fragment_mode", false);
+    bind->use_median = duckhts_bind_bool(info, "use_median", false);
+    bind->overwrite = duckhts_bind_bool(info, "overwrite", false);
 
-    val = duckdb_bind_get_named_parameter(info, "quantize");
-    if (val && !duckdb_is_null_value(val)) {
-        char *quantize = duckdb_get_varchar(val);
-        if (quantize) {
-            if (parse_quantize_string(quantize, &bind->quantize, err, sizeof(err)) != 0) {
-                duckdb_free(quantize);
-                duckdb_destroy_value(&val);
-                destroy_mosdepth_bind(bind);
-                duckdb_bind_set_error(info, err);
-                return;
-            }
-            duckdb_free(quantize);
-        }
+    int parse_rc = 0;
+    if (!read_ok) {
+        snprintf(err, sizeof(err), "duckhts_mosdepth: out of memory reading parameters");
+        parse_rc = -1;
+    } else if (thresholds) {
+        parse_rc = parse_thresholds_string(thresholds, &bind->thresholds, err, sizeof(err));
     }
-    if (val) duckdb_destroy_value(&val);
-
-    val = duckdb_bind_get_named_parameter(info, "no_per_base");
-    if (val && !duckdb_is_null_value(val)) bind->no_per_base = duckdb_get_bool(val) ? 1 : 0;
-    if (val) duckdb_destroy_value(&val);
-
-    val = duckdb_bind_get_named_parameter(info, "fast_mode");
-    if (val && !duckdb_is_null_value(val)) bind->fast_mode = duckdb_get_bool(val) ? 1 : 0;
-    if (val) duckdb_destroy_value(&val);
-
-    val = duckdb_bind_get_named_parameter(info, "fragment_mode");
-    if (val && !duckdb_is_null_value(val)) bind->fragment_mode = duckdb_get_bool(val) ? 1 : 0;
-    if (val) duckdb_destroy_value(&val);
-
-    val = duckdb_bind_get_named_parameter(info, "use_median");
-    if (val && !duckdb_is_null_value(val)) bind->use_median = duckdb_get_bool(val) ? 1 : 0;
-    if (val) duckdb_destroy_value(&val);
-
-    val = duckdb_bind_get_named_parameter(info, "overwrite");
-    if (val && !duckdb_is_null_value(val)) bind->overwrite = duckdb_get_bool(val) ? 1 : 0;
-    if (val) duckdb_destroy_value(&val);
+    if (parse_rc == 0 && quantize) {
+        parse_rc = parse_quantize_string(quantize, &bind->quantize, err, sizeof(err));
+    }
+    if (thresholds) duckdb_free(thresholds);
+    if (quantize) duckdb_free(quantize);
+    if (parse_rc != 0) {
+        destroy_mosdepth_bind(bind);
+        duckdb_bind_set_error(info, err);
+        return;
+    }
 
     if (bind->threads < 0) {
         destroy_mosdepth_bind(bind);

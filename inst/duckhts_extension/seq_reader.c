@@ -2,14 +2,9 @@
  * DuckHTS FASTA/FASTQ Reader
  *
  * Table functions for reading FASTA and FASTQ files over htslib transport.
- * htslib's sam_open() auto-detects fasta/fastq format (including .gz).
- * FASTA keeps the htslib SAM-sequence adapter; FASTQ is parsed directly into
- * projected DuckDB columns so text records do not make a temporary bam1_t
- * round trip.  The FASTA adapter gives us access to:
- *   - bam_get_qname(b)       → sequence name
- *   - bam_get_seq(b)         → packed sequence (decode with seq_nt16_str[bam_seqi()])
- *   - bam_get_qual(b)        → quality values (Phred, add 33 for ASCII)
- *   - b->core.l_qseq         → sequence length
+ * FASTA and FASTQ text is parsed directly over htslib transport (including
+ * .gz). FASTA preserves sequence spelling; FASTQ retains nt16 normalization.
+ * Recognized alignment formats use the htslib SAM-sequence adapter.
  *
  * API reference: htslib-1.23 samples/read_fast.c
  *
@@ -44,7 +39,8 @@ DUCKDB_EXTENSION_EXTERN
 #include <htslib/kseq.h>
 #include <htslib/kstring.h>
 
-#include "include/hts_io_tuning.h"
+#include "include/hts_file_access.h"
+#include "include/duckhts_errors.h"
 #include "include/duckdb_alloc.h"
 #include "include/region_list.h"
 #include "include/seq_encoding.h"
@@ -70,6 +66,7 @@ enum {
 
 typedef struct {
     char *file_path;
+    duckhts_file_access_t *access;
     char *mate_path;
     char *index_path;
     char *gzi_path;
@@ -80,7 +77,8 @@ typedef struct {
     int interleaved;
     int paired;
     int scan_sequential;
-    int direct_fastq;    /* input was detected as FASTQ; use the text parser */
+    int direct_fastq;    /* FASTQ reader over non-alignment input */
+    int direct_fasta;    /* FASTA reader over non-alignment input */
     int seq_nt16;       /* 1 if sequence_encoding := 'nt16'; SEQUENCE → LIST(UTINYINT) */
     duckhts_quality_representation qual_repr;
     duckhts_quality_encoding input_quality_encoding;
@@ -116,6 +114,7 @@ typedef struct {
     int paired;
     int count_only;
     int direct_fastq;
+    int direct_fasta;
     int fasta_count_only;
     uint64_t count_remaining;
     int pending_mate;
@@ -152,6 +151,7 @@ static void destroy_seq_bind(void *data) {
     seq_bind_data_t *b = (seq_bind_data_t *)data;
     if (!b) return;
     if (b->file_path) duckdb_free(b->file_path);
+    duckhts_file_access_destroy(b->access);
     if (b->mate_path) duckdb_free(b->mate_path);
     if (b->index_path) duckdb_free(b->index_path);
     if (b->gzi_path) duckdb_free(b->gzi_path);
@@ -442,34 +442,36 @@ static void seq_read_bind(duckdb_bind_info info, int is_fastq) {
     }
 
     /* Verify the file opens and is the expected format */
-    samFile *fp = sam_open(file_path, "r");
+    duckhts_file_access_t *access = NULL;
+    if (!duckhts_file_access_bind(info, is_fastq ? "read_fastq" : "read_fasta", &access)) {
+        duckdb_free(file_path);
+        return;
+    }
+    samFile *fp = duckhts_file_access_open(access, file_path, DUCKHTS_HTS_IO_PROFILE_METADATA);
     if (!fp) {
-        char err[512];
-        snprintf(err, sizeof(err), "Failed to open file: %s", file_path);
-        duckdb_bind_set_error(info, err);
+        duckhts_bind_errorf(info, "%s: Failed to open file: %s%s",
+                            is_fastq ? "read_fastq" : "read_fasta", file_path,
+                            duckhts_file_access_reason(access, file_path));
+        duckhts_file_access_destroy(access);
         duckdb_free(file_path);
         return;
     }
 
-    /* Check format — sam_open auto-detects */
     enum htsExactFormat fmt = hts_get_format(fp)->format;
-    if (is_fastq && fmt != fastq_format) {
-        /* Allow it but warn — htslib will still read it */
-    }
-    if (!is_fastq && fmt != fasta_format) {
-        /* Same — allow but it may not have quality */
-    }
     sam_close(fp);
 
     seq_bind_data_t *bind = duckhts_alloc_array(1, sizeof(*bind));
     if (!bind) {
         duckdb_bind_set_error(info, "FASTA/FASTQ: out of memory allocating bind state");
+        duckhts_file_access_destroy(access);
         duckdb_free(file_path);
         return;
     }
     bind->file_path = file_path;
+    bind->access = access;
     bind->is_fastq = is_fastq;
-    bind->direct_fastq = is_fastq && fmt == fastq_format;
+    bind->direct_fastq = is_fastq && fmt != sam && fmt != bam && fmt != cram;
+    bind->direct_fasta = !is_fastq && fmt != sam && fmt != bam && fmt != cram;
     bind->qual_repr = DUCKHTS_QUALITY_REPR_STRING;
     bind->input_quality_encoding = DUCKHTS_QUALITY_ENCODING_PHRED33;
 
@@ -604,16 +606,28 @@ static void seq_read_bind(duckdb_bind_info info, int is_fastq) {
         if (bind->input_quality_encoding == DUCKHTS_QUALITY_ENCODING_AUTO) {
             duckhts_quality_detect_result detect;
             char err[512];
-            if (duckhts_detect_fastq_quality_encoding(bind->file_path, 10000, &detect, err, sizeof(err)) != 0) {
+            if (duckhts_detect_fastq_quality_encoding(bind->access, bind->file_path, 10000, &detect, err, sizeof(err)) != 0) {
                 duckdb_bind_set_error(info, err);
+                destroy_seq_bind(bind);
+                return;
+            }
+            if (detect.is_ambiguous) {
+                duckdb_bind_set_error(info,
+                    "read_fastq: ambiguous quality encoding; set input_quality_encoding explicitly");
                 destroy_seq_bind(bind);
                 return;
             }
             bind->input_quality_encoding = detect.guessed_encoding;
             if (bind->paired) {
                 duckhts_quality_detect_result mate_detect;
-                if (duckhts_detect_fastq_quality_encoding(bind->mate_path, 10000, &mate_detect, err, sizeof(err)) != 0) {
+                if (duckhts_detect_fastq_quality_encoding(bind->access, bind->mate_path, 10000, &mate_detect, err, sizeof(err)) != 0) {
                     duckdb_bind_set_error(info, err);
+                    destroy_seq_bind(bind);
+                    return;
+                }
+                if (mate_detect.is_ambiguous) {
+                    duckdb_bind_set_error(info,
+                        "read_fastq: ambiguous quality encoding in mate; set input_quality_encoding explicitly");
                     destroy_seq_bind(bind);
                     return;
                 }
@@ -670,6 +684,12 @@ static void fastq_read_bind(duckdb_bind_info info) { seq_read_bind(info, 1); }
  * Init
  * ================================================================ */
 
+static void seq_init_path_error(duckdb_init_info info, const seq_bind_data_t *bind,
+                                const char *detail, const char *path) {
+    duckhts_init_errorf(info, "%s: %s: %s%s", bind->is_fastq ? "read_fastq" : "read_fasta", detail,
+                        path, duckhts_file_access_reason(bind->access, path));
+}
+
 static void seq_read_init(duckdb_init_info info) {
     seq_bind_data_t *bind = (seq_bind_data_t *)duckdb_init_get_bind_data(info);
 
@@ -694,6 +714,7 @@ static void seq_read_init(duckdb_init_info info) {
 
     init->is_fastq = bind->is_fastq;
     init->direct_fastq = bind->direct_fastq;
+    init->direct_fasta = bind->direct_fasta && bind->n_regions == 0;
     init->paired = bind->paired;
     init->interleaved = bind->interleaved;
     init->seq_nt16 = bind->seq_nt16;
@@ -725,7 +746,8 @@ static void seq_read_init(duckdb_init_info info) {
 
     if (init->column_count == 0 && bind->n_regions == 0) {
         if (bind->is_fastq && !bind->paired && !bind->interleaved && !bind->scan_sequential) {
-            faidx_t *fqi = fai_load3_format(bind->file_path, NULL, NULL, 0, FAI_FASTQ);
+            faidx_t *fqi = duckhts_file_access_fai_load(bind->access, bind->file_path, NULL, NULL, 0, FAI_FASTQ,
+                                                        DUCKHTS_HTS_IO_PROFILE_METADATA);
             if (fqi) {
                 init->count_only = 1;
                 init->count_remaining = (uint64_t)faidx_nseq(fqi);
@@ -738,8 +760,9 @@ static void seq_read_init(duckdb_init_info info) {
         } else if (!bind->is_fastq) {
             faidx_t *fai_count = bind->scan_sequential
                 ? NULL
-                : fai_load3_format(bind->file_path, bind->index_path,
-                                   bind->gzi_path, 0, FAI_FASTA);
+                : duckhts_file_access_fai_load(bind->access, bind->file_path, bind->index_path,
+                                               bind->gzi_path, 0, FAI_FASTA,
+                                               DUCKHTS_HTS_IO_PROFILE_METADATA);
             if (fai_count) {
                 init->count_only = 1;
                 init->count_remaining = (uint64_t)faidx_nseq(fai_count);
@@ -750,14 +773,13 @@ static void seq_read_init(duckdb_init_info info) {
                 return;
             }
             init->fasta_count_only = 1;
-            init->count_fp = hts_open(bind->file_path, "r");
+            init->count_fp = duckhts_file_access_open(bind->access, bind->file_path, DUCKHTS_HTS_IO_PROFILE_STREAMING);
             if (!init->count_fp) {
-                duckdb_init_set_error(info, "Failed to open FASTA file");
+                duckhts_init_errorf(info, "Failed to open FASTA file%s",
+                                duckhts_file_access_reason(bind->access, bind->file_path));
                 destroy_seq_init(init);
                 return;
             }
-            duckhts_apply_remote_hts_tuning(init->count_fp, bind->file_path,
-                                            DUCKHTS_HTS_IO_PROFILE_STREAMING);
             init->done = 0;
             duckdb_init_set_max_threads(info, 1);
             duckdb_init_set_init_data(info, init, destroy_seq_init);
@@ -765,24 +787,21 @@ static void seq_read_init(duckdb_init_info info) {
         }
     }
 
-    if (bind->direct_fastq) {
-        init->count_fp = hts_open(bind->file_path, "r");
+    if (bind->direct_fastq || init->direct_fasta) {
+        init->count_fp = duckhts_file_access_open(bind->access, bind->file_path, DUCKHTS_HTS_IO_PROFILE_STREAMING);
         if (!init->count_fp) {
-            duckdb_init_set_error(info, "Failed to open FASTQ file");
+            duckhts_init_errorf(info, "Failed to open sequence file%s",
+                                duckhts_file_access_reason(bind->access, bind->file_path));
             destroy_seq_init(init);
             return;
         }
-        duckhts_apply_remote_hts_tuning(init->count_fp, bind->file_path,
-                                        DUCKHTS_HTS_IO_PROFILE_STREAMING);
         if (bind->paired) {
-            init->count_fp_mate = hts_open(bind->mate_path, "r");
+            init->count_fp_mate = duckhts_file_access_open(bind->access, bind->mate_path, DUCKHTS_HTS_IO_PROFILE_STREAMING);
             if (!init->count_fp_mate) {
-                duckdb_init_set_error(info, "Failed to open mate FASTQ file");
+                seq_init_path_error(info, bind, "Failed to open mate FASTQ file", bind->mate_path);
                 destroy_seq_init(init);
                 return;
             }
-            duckhts_apply_remote_hts_tuning(init->count_fp_mate, bind->mate_path,
-                                            DUCKHTS_HTS_IO_PROFILE_STREAMING);
         }
         init->done = 0;
         duckdb_init_set_max_threads(info, 1);
@@ -790,21 +809,34 @@ static void seq_read_init(duckdb_init_info info) {
         return;
     }
 
+    if (!bind->is_fastq && bind->n_regions > 0) {
+        init->fai = duckhts_file_access_fai_load(bind->access, bind->file_path, bind->index_path,
+                                                 bind->gzi_path, 0, FAI_FASTA,
+                                                 DUCKHTS_HTS_IO_PROFILE_INDEXED_REGION);
+        if (!init->fai) {
+            duckdb_init_set_error(info, "read_fasta: region query requires a FASTA index (.fai); run fasta_index(path) first");
+            destroy_seq_init(init);
+            return;
+        }
+        duckdb_init_set_max_threads(info, 1);
+        duckdb_init_set_init_data(info, init, destroy_seq_init);
+        return;
+    }
+
     /* sam_open handles .gz / .bgzf transparently */
-    init->fp = sam_open(bind->file_path, "r");
+    init->fp = duckhts_file_access_open(bind->access, bind->file_path, DUCKHTS_HTS_IO_PROFILE_STREAMING);
     if (!init->fp) {
-        duckdb_init_set_error(info, "Failed to open sequence file");
+        duckhts_init_errorf(info, "Failed to open sequence file%s",
+                                duckhts_file_access_reason(bind->access, bind->file_path));
         destroy_seq_init(init);
         return;
     }
-    duckhts_apply_remote_hts_tuning(init->fp, bind->file_path,
-                                    DUCKHTS_HTS_IO_PROFILE_STREAMING);
 
     /* sam_hdr_read for FASTA/FASTQ returns a valid (possibly empty) header */
     init->hdr = sam_hdr_read(init->fp);
     if (!init->hdr) {
         sam_close(init->fp); init->fp = NULL;
-        duckdb_init_set_error(info, "Failed to read header");
+        seq_init_path_error(info, bind, "Failed to read header", bind->file_path);
         destroy_seq_init(init);
         return;
     }
@@ -817,17 +849,15 @@ static void seq_read_init(duckdb_init_info info) {
     }
 
     if (bind->paired) {
-        init->fp_mate = sam_open(bind->mate_path, "r");
+        init->fp_mate = duckhts_file_access_open(bind->access, bind->mate_path, DUCKHTS_HTS_IO_PROFILE_STREAMING);
         if (!init->fp_mate) {
-            duckdb_init_set_error(info, "Failed to open mate FASTQ file");
+            seq_init_path_error(info, bind, "Failed to open mate FASTQ file", bind->mate_path);
             destroy_seq_init(init);
             return;
         }
-        duckhts_apply_remote_hts_tuning(init->fp_mate, bind->mate_path,
-                                        DUCKHTS_HTS_IO_PROFILE_STREAMING);
         init->hdr_mate = sam_hdr_read(init->fp_mate);
         if (!init->hdr_mate) {
-            duckdb_init_set_error(info, "Failed to read mate FASTQ header");
+            seq_init_path_error(info, bind, "Failed to read mate FASTQ header", bind->mate_path);
             destroy_seq_init(init);
             return;
         }
@@ -839,22 +869,17 @@ static void seq_read_init(duckdb_init_info info) {
         }
     }
 
-    if (!bind->is_fastq && bind->n_regions > 0) {
-        init->fai = fai_load3_format(bind->file_path, bind->index_path,
-                                     bind->gzi_path, 0, FAI_FASTA);
-        if (!init->fai) {
-            duckdb_init_set_error(info, "read_fasta: region query requires a FASTA index (.fai); run fasta_index(path) first");
-            destroy_seq_init(init);
-            return;
-        }
-        duckhts_apply_remote_faidx_tuning(init->fai, bind->file_path,
-                                          DUCKHTS_HTS_IO_PROFILE_INDEXED_REGION);
-    }
-
     init->done = 0;
 
     duckdb_init_set_max_threads(info, 1);
     duckdb_init_set_init_data(info, init, destroy_seq_init);
+}
+
+static void seq_mate_mismatch(duckdb_function_info info, const seq_bind_data_t *bind,
+                              const char *first_name, const char *second_name) {
+    duckhts_scan_errorf(info,
+                        "read_fastq: mate files out of sync (QNAME mismatch: '%s' vs '%s') in '%s' and '%s'",
+                        first_name, second_name, bind->file_path, bind->mate_path);
 }
 
 static uint8_t fastq_stored_quality(char ascii_quality) {
@@ -899,6 +924,9 @@ static int seq_fastq_materialize_record(duckdb_function_info info,
                 }
                 list_data[row].offset = child_offset;
                 list_data[row].length = (idx_t)seq_len;
+            } else if (!init->is_fastq) {
+                duckdb_vector_assign_string_element_len(
+                    vec, row, record->sequence.s ? record->sequence.s : "", (idx_t)seq_len);
             } else if (seq_len > 0) {
                 if (ensure_buf(&init->seq_buf, &init->seq_buf_cap, seq_len) != 0) {
                     duckdb_function_set_error(
@@ -1033,13 +1061,8 @@ static void seq_fastq_direct_function(duckdb_function_info info,
                     memcmp(init->fastq_record.name.s,
                            init->fastq_record_mate.name.s,
                            init->fastq_record.name.l) != 0) {
-                    char msg[768];
-                    snprintf(msg, sizeof(msg),
-                             "read_fastq: mate files out of sync "
-                             "(QNAME mismatch: '%s' vs '%s')",
-                             init->fastq_record.name.s,
-                             init->fastq_record_mate.name.s);
-                    duckdb_function_set_error(info, msg);
+                    seq_mate_mismatch(info, bind, init->fastq_record.name.s,
+                                      init->fastq_record_mate.name.s);
                     goto error;
                 }
                 record = &init->fastq_record;
@@ -1088,6 +1111,64 @@ error:
     duckdb_data_chunk_set_size(output, 0);
 }
 
+/* Keep the next header in record->line while emitting the current record.
+ * Sequence whitespace is formatting; all other bytes retain their spelling. */
+static int fasta_read_record(htsFile *fp, fastq_record_t *record,
+                             int keep_name, int keep_sequence) {
+    int ret;
+    record->name.l = 0;
+    record->sequence.l = 0;
+    record->sequence_len = 0;
+    if (record->line.l == 0) {
+        do {
+            ret = hts_getline(fp, KS_SEP_LINE, &record->line);
+            if (ret == -1) return 0;
+            if (ret < -1) return -1;
+        } while (record->line.l == 0);
+    }
+    if (record->line.s[0] != '>') return -1;
+    if (fastq_extract_qname(&record->line, &record->name, keep_name) < 0) return -1;
+    while ((ret = hts_getline(fp, KS_SEP_LINE, &record->line)) >= 0) {
+        if (record->line.l > 0 && record->line.s[0] == '>') return 1;
+        for (size_t i = 0; i < record->line.l; i++) {
+            unsigned char base = (unsigned char)record->line.s[i];
+            if (isspace(base)) continue;
+            if (record->sequence_len == INT_MAX) return -1;
+            record->sequence_len++;
+            if (keep_sequence && kputc(base, &record->sequence) < 0) return -1;
+        }
+    }
+    record->line.l = 0;
+    return ret == -1 ? 1 : -1;
+}
+
+static void seq_fasta_direct_function(duckdb_function_info info,
+                                       duckdb_data_chunk output,
+                                       seq_init_data_t *init) {
+    idx_t row_count = 0;
+    while (row_count < duckdb_vector_size()) {
+        int ret = fasta_read_record(init->count_fp, &init->fastq_record,
+                                    init->fastq_need_name, init->fastq_need_sequence);
+        if (ret == 0) {
+            init->done = 1;
+            break;
+        }
+        if (ret < 0) {
+            duckdb_function_set_error(info, "read_fasta: failed while parsing FASTA record");
+            goto error;
+        }
+        if (seq_fastq_materialize_record(info, output, init, &init->fastq_record,
+                                         row_count, 0) < 0) goto error;
+        row_count++;
+    }
+    duckdb_data_chunk_set_size(output, row_count);
+    return;
+
+error:
+    init->done = 1;
+    duckdb_data_chunk_set_size(output, 0);
+}
+
 static void seq_fasta_count_only_function(duckdb_function_info info,
                                           duckdb_data_chunk output,
                                           seq_init_data_t *init,
@@ -1123,11 +1204,17 @@ static void seq_fasta_count_only_function(duckdb_function_info info,
 /* ================================================================
  * Scan
  *
- * FASTQ takes the direct projected path above.  FASTA uses sam_read1() to
- * read each record into a bam1_t and extracts fields with bam_get_* macros.
+ * Text inputs take the direct projected paths above; indexed FASTA uses
+ * faidx. Alignment inputs use sam_read1() and bam_get_* macros.
  *
  * Reference: htslib-1.23/samples/read_fast.c
  * ================================================================ */
+
+static void seq_alignment_read_error(duckdb_function_info info, seq_bind_data_t *bind,
+                                     const char *path, int status) {
+    duckhts_scan_errorf(info, "%s: failed to read '%s' (htslib status %d)",
+                        bind->is_fastq ? "read_fastq" : "read_fasta", path, status);
+}
 
 static void seq_read_function(duckdb_function_info info, duckdb_data_chunk output) {
     seq_bind_data_t *bind = (seq_bind_data_t *)duckdb_function_get_bind_data(info);
@@ -1157,6 +1244,10 @@ static void seq_read_function(duckdb_function_info info, duckdb_data_chunk outpu
 
     if (init->fasta_count_only) {
         seq_fasta_count_only_function(info, output, init, bind);
+        return;
+    }
+    if (init->direct_fasta) {
+        seq_fasta_direct_function(info, output, init);
         return;
     }
 
@@ -1243,9 +1334,21 @@ static void seq_read_function(duckdb_function_info info, duckdb_data_chunk outpu
                 init->pending_mate = 0;
             } else {
                 int r1 = sam_read1(init->fp, init->hdr, init->rec);
+                if (r1 < -1) {
+                    seq_alignment_read_error(info, bind, bind->file_path, r1);
+                    init->done = 1;
+                    duckdb_data_chunk_set_size(output, 0);
+                    return;
+                }
                 int r2 = sam_read1(init->fp_mate, init->hdr_mate, init->rec_mate);
-                if (r1 < 0 || r2 < 0) {
-                    if (r1 < 0 && r2 < 0) {
+                if (r2 < -1) {
+                    seq_alignment_read_error(info, bind, bind->mate_path, r2);
+                    init->done = 1;
+                    duckdb_data_chunk_set_size(output, 0);
+                    return;
+                }
+                if (r1 == -1 || r2 == -1) {
+                    if (r1 == -1 && r2 == -1) {
                         init->done = 1;
                         break;
                     }
@@ -1259,11 +1362,7 @@ static void seq_read_function(duckdb_function_info info, duckdb_data_chunk outpu
                 const char *q1 = bam_get_qname(init->rec);
                 const char *q2 = bam_get_qname(init->rec_mate);
                 if (!q1 || !q2 || strcmp(q1, q2) != 0) {
-                    char msg[256];
-                    snprintf(msg, sizeof(msg),
-                        "read_fastq: mate files out of sync (QNAME mismatch: '%s' vs '%s')",
-                        q1 ? q1 : "", q2 ? q2 : "");
-                    duckdb_function_set_error(info, msg);
+                    seq_mate_mismatch(info, bind, q1 ? q1 : "", q2 ? q2 : "");
                     init->done = 1;
                     duckdb_data_chunk_set_size(output, 0);
                     return;
@@ -1274,8 +1373,13 @@ static void seq_read_function(duckdb_function_info info, duckdb_data_chunk outpu
             }
         } else {
             int ret = sam_read1(init->fp, init->hdr, init->rec);
-            if (ret < 0) {
-                /* -1 = EOF, < -1 = error */
+            if (ret < -1) {
+                seq_alignment_read_error(info, bind, bind->file_path, ret);
+                init->done = 1;
+                duckdb_data_chunk_set_size(output, 0);
+                return;
+            }
+            if (ret == -1) {
                 if (init->interleaved && init->interleaved_mate == 2) {
                     duckdb_function_set_error(info,
                         "read_fastq: interleaved file has an unpaired record");
@@ -1489,6 +1593,9 @@ static void destroy_fasta_index_bind(void *data) {
 }
 
 static void fasta_index_bind(duckdb_bind_info info) {
+    if (!duckhts_file_access_bind_writer(info, "fasta_index")) {
+        return;
+    }
     duckdb_value path_val = duckdb_bind_get_parameter(info, 0);
     char *file_path = duckdb_get_varchar(path_val);
     duckdb_destroy_value(&path_val);
@@ -1542,6 +1649,7 @@ static void fasta_index_init(duckdb_init_info info) {
     state->emitted = 0;
     duckdb_init_set_init_data(info, state, duckdb_free);
     duckdb_init_set_max_threads(info, 1);
+    /* duckhts-file-access: allow fasta_index writes its index beside the input */
     if (fai_build3(bind->path, bind->requested_index_path, NULL) != 0) {
         char err[512];
         snprintf(err, sizeof(err), "fasta_index: failed to build index for %s", bind->path);

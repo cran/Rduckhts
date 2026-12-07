@@ -48,8 +48,8 @@ library(DBI)
     expect_error(case$wrapper(con, "bad", path, attributes = 1), "character vector")
     expect_error(case$wrapper(con, "bad", path, attributes = NA_character_), "NA")
     expect_error(case$wrapper(con, "bad", path, attributes = ""), "empty")
-    expect_error(case$wrapper(con, "bad", path, attributes = "START"), "collides")
-    expect_error(case$wrapper(con, "bad", path, attributes = c("ID", "id")), "distinct")
+    expect_error(case$wrapper(con, "bad", path, attributes = "START"), "name the same column")
+    expect_error(case$wrapper(con, "bad", path, attributes = c("ID", "id")), "name the same column")
     expect_error(case$wrapper(con, "bad", path, attributes = paste0("k", 1:257)), "256")
 
     for (invalid in list(NA_character_, "START")) {
@@ -57,7 +57,7 @@ library(DBI)
       expected <- dbGetQuery(con, "SELECT marker FROM preserved ORDER BY marker")
       expect_error(
         case$wrapper(con, "preserved", path, attributes = invalid, overwrite = TRUE),
-        if (is.na(invalid)) "NA" else "collides",
+        if (is.na(invalid)) "NA" else "name the same column",
         info = kind
       )
       expect_true(dbExistsTable(con, "preserved"), info = paste(kind, invalid))
@@ -71,3 +71,33 @@ library(DBI)
     }
   }
 })()
+
+# The readers of this file through the DuckDB file system of the connection
+# (SET duckhts_file_system = 'duckdb'). htslib's own file access is the oracle:
+# the same relation must have the same row count and row hashes.
+test_gff_duckdb_file_system <- function() {
+  con <- rduckhts_connect()
+  on.exit(dbDisconnect(con, shutdown = TRUE), add = TRUE)
+  extdata <- function(name) {
+    dbQuoteString(con, system.file("extdata", name, package = "Rduckhts", mustWork = TRUE))
+  }
+  digest <- function(relation) {
+    dbGetQuery(con, sprintf(
+      "SELECT count(*) AS n, sum(hash(t))::VARCHAR AS row_hashes FROM (%s) t", relation))
+  }
+  relations <- c(
+    sprintf("SELECT * FROM read_gff(%s, region := 'X:2934816-2935190')", extdata("gff_file.gff.gz"))
+  )
+  expected <- lapply(relations, digest)
+  for (rows in expected) expect_true(rows$n > 0)
+
+  dbExecute(con, "SET duckhts_file_system = 'duckdb'")
+  for (i in seq_along(relations)) expect_equal(digest(relations[[i]]), expected[[i]])
+  missing <- dbQuoteString(con, file.path(tempdir(), "duckhts_no_such_input"))
+  expect_error(
+    digest(sprintf("SELECT * FROM read_gff(%s)", missing)),
+    'Cannot open file "[^"]*duckhts_no_such_input"'
+  )
+}
+
+test_gff_duckdb_file_system()

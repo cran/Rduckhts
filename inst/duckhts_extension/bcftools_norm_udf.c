@@ -11,7 +11,7 @@ DUCKDB_EXTENSION_EXTERN
 #include <htslib/hts.h>
 #include <htslib/kstring.h>
 
-#include "reference_cache.h"
+#include "reference_access.h"
 
 #define NORM_ALN_WIN 100
 enum {
@@ -113,8 +113,57 @@ static inline int has_non_acgtn(const char *seq, int nseq) {
     return 0;
 }
 
+/* A mate breakend holds '[' or ']'; a single breakend, as htslib 1.25 classes
+ * it, starts or ends with '.' after or before its bases (A. or .A). */
 static int is_breakend_alt(const char *alt) {
-    return alt && (strchr(alt, '[') || strchr(alt, ']'));
+    if (!alt) return 0;
+    if (strchr(alt, '[') || strchr(alt, ']')) return 1;
+    size_t len = strlen(alt);
+    return len >= 2 && (alt[0] == '.' || alt[len - 1] == '.');
+}
+
+/* Symbolic alleles whose length htslib takes from INFO/SVLEN
+ * (svlen_on_ref_for_vcf_alt in htslib 1.25 hts_internal.h). */
+static int is_svlen_symbolic_alt(const char *alt) {
+    size_t len = alt ? strlen(alt) : 0;
+    if (len < 5 || alt[0] != '<' || alt[len - 1] != '>') return 0;
+    if (alt[4] != '>' && alt[4] != ':') return 0;
+    return !strncmp(alt, "<CNV", 4) || !strncmp(alt, "<DEL", 4) ||
+           !strncmp(alt, "<DUP", 4) || !strncmp(alt, "<INV", 4);
+}
+
+/* The reference length htslib 1.25 gives a record (get_rlen in vcf.c): the
+ * longest of REF, the span to INFO/END and |SVLEN| + 1 when an ALT takes its
+ * length from SVLEN. An END before POS and an SVLEN of 0 count as absent. */
+static int64_t symbolic_record_rlen(int64_t pos1, size_t ref_len, int has_end_pos, int64_t end_pos,
+                                    int has_svlen, int64_t svlen, char **alts, int n_alt) {
+    int64_t rlen = (int64_t)ref_len;
+    if (has_end_pos && end_pos >= pos1 && end_pos - pos1 + 1 > rlen) rlen = end_pos - pos1 + 1;
+    int svlen_applies = 0;
+    for (int i = 0; i < n_alt; i++) svlen_applies |= is_svlen_symbolic_alt(alts[i]);
+    if (svlen_applies && has_svlen && svlen != 0) {
+        int64_t from_svlen = (svlen < 0 ? -svlen : svlen) + 1;
+        if (from_svlen > rlen) rlen = from_svlen;
+    }
+    return rlen;
+}
+
+/* The first base an IUPAC code stands for, keeping case, as bcftools 1.25
+ * iupac2first maps it; 0 for a character that is not a base code. */
+static char iupac_first_base(char c) {
+    switch (c) {
+    case 'A': case 'R': case 'W': case 'M': case 'D': case 'H': case 'V': return 'A';
+    case 'a': case 'r': case 'w': case 'm': case 'd': case 'h': case 'v': return 'a';
+    case 'C': case 'Y': case 'S': case 'B': return 'C';
+    case 'c': case 'y': case 's': case 'b': return 'c';
+    case 'G': case 'K': return 'G';
+    case 'g': case 'k': return 'g';
+    case 'T': return 'T';
+    case 't': return 't';
+    case 'N': return 'N';
+    case 'n': return 'n';
+    default: return 0;
+    }
 }
 
 static int is_spanning_deletion_alt(const char *alt) {
@@ -132,19 +181,20 @@ static int is_gvcf_symbolic_alt(const char *alt) {
     return alt && (strcmp(alt, "<NON_REF>") == 0 || strcmp(alt, "<*>") == 0);
 }
 
-static int is_gvcf_ignored_alt(const char *alt) {
-    return is_gvcf_symbolic_alt(alt) || is_spanning_deletion_alt(alt);
+static void bcftools_norm_row_init(duckdb_init_info info) {
+    duckhts_reference_access_scalar_init(info, "bcftools_norm_row");
 }
 
-static duckhts_reference_entry_t *get_norm_cache_entry(const char *fasta_path,
-    const char *fai_path, const char *gzi_path, char **err) {
+static duckhts_reference_entry_t *get_norm_cache_entry(duckhts_reference_access_t *references,
+    const char *fasta_path, const char *fai_path, const char *gzi_path, char **err) {
     const char *cause = NULL;
-    duckhts_reference_entry_t *entry =
-        duckhts_reference_cache_get(fasta_path, fai_path, gzi_path, 1, &cause);
+    const char *reason = "";
+    duckhts_reference_entry_t *entry = duckhts_reference_access_get(
+        references, fasta_path, fai_path, gzi_path, 1, &cause, &reason);
     if (!entry) {
-        char message[256];
-        snprintf(message, sizeof(message), "bcftools_norm_row: %s", cause);
-        *err = dup_cstr(message);
+        size_t message_size = sizeof("bcftools_norm_row: ") + strlen(cause) + strlen(reason);
+        *err = malloc(message_size);
+        if (*err) snprintf(*err, message_size, "bcftools_norm_row: %s%s", cause, reason);
     }
     return entry;
 }
@@ -153,12 +203,15 @@ static char *fetch_windowed_sequence(duckhts_reference_entry_t *entry,
     const char *chrom, hts_pos_t start0, hts_pos_t end0) {
     char *bases = duckhts_reference_fetch(entry, chrom, start0, end0,
                                         DUCKHTS_REFERENCE_CLIP_END);
-    /* bcftools normalization interprets non-ACGTN reference bases as N.
-     * Do not alter shared cached bytes: munge preserves IUPAC characters. */
+    /* bcftools 1.25 normalization reads an IUPAC code in the reference as the
+     * first base it stands for and leaves other characters as they are.
+     * duckhts_reference_fetch returns a copy, so the cached bytes keep the
+     * codes that munge reports. */
     if (bases) {
-        for (char *p = bases; *p; p++)
-            if (*p != 'A' && *p != 'C' && *p != 'G' && *p != 'T' && *p != 'N')
-                *p = 'N';
+        for (char *p = bases; *p; p++) {
+            char base = iupac_first_base(*p);
+            if (base) *p = base;
+        }
     }
     return bases;
 }
@@ -435,7 +488,7 @@ static hts_pos_t realign_left_cached(duckhts_reference_entry_t *cache,
     return new_pos;
 }
 
-static void set_result_passthrough(norm_result_t *result,
+static int set_result_passthrough(norm_result_t *result,
                                    int64_t pos1,
                                    int64_t end_pos1,
                                    const char *ref,
@@ -448,7 +501,8 @@ static void set_result_passthrough(norm_result_t *result,
     result->pos1 = pos1;
     result->end_pos1 = end_pos1;
     result->ref = dup_cstr(ref);
-    copy_alt_array(alts, n_alt, &result->alts, &result->n_alt);
+    if (ref && !result->ref) return 0;
+    return copy_alt_array(alts, n_alt, &result->alts, &result->n_alt);
 }
 
 static void set_result_applicable(norm_result_t *result,
@@ -493,6 +547,7 @@ static int normalize_variant_row(duckhts_reference_entry_t *cache,
     int any_breakend = 0;
     int any_spanning = 0;
     int64_t original_end;
+    int64_t record_rlen;
     hts_pos_t new_pos0;
     int full_ref_len;
     char *out_ref = NULL;
@@ -503,7 +558,7 @@ static int normalize_variant_row(duckhts_reference_entry_t *cache,
 
     if (!chrom || !*chrom || !ref_in || !*ref_in || pos1 < 1) {
         original_end = (pos1 >= 1 && ref_in) ? pos1 + (int64_t)strlen(ref_in) - 1 : 0;
-        set_result_passthrough(result, pos1, original_end, ref_in, alt_in, n_alt_in, "NullInput");
+        if (!set_result_passthrough(result, pos1, original_end, ref_in, alt_in, n_alt_in, "NullInput")) goto oom;
         return 1;
     }
 
@@ -517,14 +572,9 @@ static int normalize_variant_row(duckhts_reference_entry_t *cache,
 
     original_end = has_end_pos ? end_pos_in : pos1 + (int64_t)strlen(orig_ref) - 1;
 
-    if (n_orig_alt == 0) {
-        set_result_applicable(result, 0, "RefOnly", pos1, original_end, orig_ref, orig_alt, n_orig_alt);
-        return 1;
-    }
-
     for (int i = 0; i < n_orig_alt; i++) {
         if (!orig_alt[i] || !*orig_alt[i]) {
-            set_result_passthrough(result, pos1, original_end, orig_ref, orig_alt, n_orig_alt, "NullInput");
+            if (!set_result_passthrough(result, pos1, original_end, orig_ref, orig_alt, n_orig_alt, "NullInput")) goto oom;
             free(orig_ref);
             free_string_array(orig_alt, n_orig_alt);
             return 1;
@@ -536,19 +586,13 @@ static int normalize_variant_row(duckhts_reference_entry_t *cache,
     int n_gvcf_ignored = 0;
     int has_gvcf_symbolic = 0;
     for (int i = 0; i < n_orig_alt; i++) {
-        if (!is_gvcf_ignored_alt(orig_alt[i])) continue;
+        if (!is_gvcf_symbolic_alt(orig_alt[i])) continue;
         n_gvcf_ignored++;
         if (is_gvcf_symbolic_alt(orig_alt[i])) has_gvcf_symbolic = 1;
     }
     if (n_gvcf_ignored > 0) {
         if (n_gvcf_ignored == n_orig_alt) {
-            if (has_gvcf_symbolic) {
-                set_result_applicable(result, 0, "GVCFReferenceBlock", pos1, original_end, orig_ref, orig_alt, n_orig_alt);
-            } else {
-                set_result_passthrough(result, pos1, original_end, orig_ref, orig_alt, n_orig_alt, "SpanningDeletion");
-                free(orig_ref);
-                free_string_array(orig_alt, n_orig_alt);
-            }
+            set_result_applicable(result, 0, "GVCFReferenceBlock", pos1, original_end, orig_ref, orig_alt, n_orig_alt);
             return 1;
         }
 
@@ -564,7 +608,7 @@ static int normalize_variant_row(duckhts_reference_entry_t *cache,
         }
         int real_i = 0;
         for (int i = 0; i < n_orig_alt; i++) {
-            if (is_gvcf_ignored_alt(orig_alt[i])) continue;
+            if (is_gvcf_symbolic_alt(orig_alt[i])) continue;
             real_alt[real_i] = dup_cstr(orig_alt[i]);
             if (!real_alt[real_i]) {
                 free_string_array(real_alt, n_real_alt);
@@ -588,9 +632,10 @@ static int normalize_variant_row(duckhts_reference_entry_t *cache,
         free(real_to_orig);
 
         if (!real_result.applicable) {
-            set_result_passthrough(result, pos1, original_end, orig_ref, orig_alt, n_orig_alt,
-                                   real_result.status ? real_result.status : "GVCFMixedPassthrough");
+            int copied = set_result_passthrough(result, pos1, original_end, orig_ref, orig_alt, n_orig_alt,
+                                                real_result.status ? real_result.status : "GVCFMixedPassthrough");
             free_norm_result(&real_result);
+            if (!copied) goto oom;
             free(orig_ref);
             free_string_array(orig_alt, n_orig_alt);
             return 1;
@@ -607,7 +652,7 @@ static int normalize_variant_row(duckhts_reference_entry_t *cache,
         real_i = 0;
         for (int i = 0; i < n_orig_alt; i++) {
             const char *src_alt = NULL;
-            if (is_gvcf_ignored_alt(orig_alt[i])) {
+            if (is_gvcf_symbolic_alt(orig_alt[i])) {
                 src_alt = orig_alt[i];
             } else {
                 src_alt = real_i < real_result.n_alt ? real_result.alts[real_i] : NULL;
@@ -636,19 +681,19 @@ static int normalize_variant_row(duckhts_reference_entry_t *cache,
     }
 
     if (any_breakend) {
-        set_result_passthrough(result, pos1, original_end, orig_ref, orig_alt, n_orig_alt, "Breakend");
+        if (!set_result_passthrough(result, pos1, original_end, orig_ref, orig_alt, n_orig_alt, "Breakend")) goto oom;
         free(orig_ref);
         free_string_array(orig_alt, n_orig_alt);
         return 1;
     }
     if (any_spanning) {
-        set_result_passthrough(result, pos1, original_end, orig_ref, orig_alt, n_orig_alt, "SpanningDeletion");
+        if (!set_result_passthrough(result, pos1, original_end, orig_ref, orig_alt, n_orig_alt, "SpanningDeletion")) goto oom;
         free(orig_ref);
         free_string_array(orig_alt, n_orig_alt);
         return 1;
     }
     if (has_non_acgtn(orig_ref, (int)strlen(orig_ref))) {
-        set_result_passthrough(result, pos1, original_end, orig_ref, orig_alt, n_orig_alt, "InvalidRefAllele");
+        if (!set_result_passthrough(result, pos1, original_end, orig_ref, orig_alt, n_orig_alt, "InvalidRefAllele")) goto oom;
         free(orig_ref);
         free_string_array(orig_alt, n_orig_alt);
         return 1;
@@ -656,20 +701,26 @@ static int normalize_variant_row(duckhts_reference_entry_t *cache,
 
     ref_fetch = fetch_windowed_sequence(cache, chrom, pos1 - 1, pos1 + (int64_t)strlen(orig_ref) - 2);
     if (!ref_fetch) {
-        set_result_passthrough(result, pos1, original_end, orig_ref, orig_alt, n_orig_alt, "MissingContig");
+        if (!set_result_passthrough(result, pos1, original_end, orig_ref, orig_alt, n_orig_alt, "MissingContig")) goto oom;
         free(orig_ref);
         free_string_array(orig_alt, n_orig_alt);
         return 1;
     }
     if (strcasecmp(ref_fetch, orig_ref) != 0) {
         free(ref_fetch);
-        set_result_passthrough(result, pos1, original_end, orig_ref, orig_alt, n_orig_alt, "RefMismatch");
+        ref_fetch = NULL;
+        if (!set_result_passthrough(result, pos1, original_end, orig_ref, orig_alt, n_orig_alt, "RefMismatch")) goto oom;
         free(orig_ref);
         free_string_array(orig_alt, n_orig_alt);
         return 1;
     }
     free(ref_fetch);
     ref_fetch = NULL;
+
+    if (n_orig_alt == 0) {
+        set_result_applicable(result, 0, "RefOnly", pos1, original_end, orig_ref, orig_alt, n_orig_alt);
+        return 1;
+    }
 
     {
         size_t ref_len = strlen(orig_ref);
@@ -690,13 +741,13 @@ static int normalize_variant_row(duckhts_reference_entry_t *cache,
             }
             alt_len = strlen(alt);
             if (has_non_acgtn(alt, (int)alt_len)) {
-                set_result_passthrough(result, pos1, original_end, orig_ref, orig_alt, n_orig_alt, "InvalidAltAllele");
+                if (!set_result_passthrough(result, pos1, original_end, orig_ref, orig_alt, n_orig_alt, "InvalidAltAllele")) goto oom;
                 free(orig_ref);
                 free_string_array(orig_alt, n_orig_alt);
                 return 1;
             }
             if (alt_len == ref_len && strcmp(alt, orig_ref) == 0) {
-                set_result_passthrough(result, pos1, original_end, orig_ref, orig_alt, n_orig_alt, "DuplicateAllele");
+                if (!set_result_passthrough(result, pos1, original_end, orig_ref, orig_alt, n_orig_alt, "DuplicateAllele")) goto oom;
                 free(orig_ref);
                 free_string_array(orig_alt, n_orig_alt);
                 return 1;
@@ -713,6 +764,21 @@ static int normalize_variant_row(duckhts_reference_entry_t *cache,
         }
     }
 
+    /* bcftools 1.25 does not realign a multiallelic record with a symbolic
+     * ALT. Mixed gVCF rows were handled above, a documented DuckHTS extension. */
+    if (n_orig_alt > 1) {
+        for (int i = 0; i < n_orig_alt; i++) {
+            if (orig_alt[i][0] != '<') continue;
+            if (!set_result_passthrough(result, pos1, original_end, orig_ref, orig_alt, n_orig_alt,
+                                        "SymbolicAllele")) goto oom;
+            free(orig_ref);
+            free_string_array(orig_alt, n_orig_alt);
+            return 1;
+        }
+    }
+    record_rlen = symbolic_record_rlen(pos1, strlen(orig_ref), has_end_pos, end_pos_in,
+                                       has_svlen, svlen_in, orig_alt, n_orig_alt);
+
     n_allele = n_orig_alt + 1;
     als = (kstring_t *)calloc((size_t)n_allele, sizeof(kstring_t));
     sym = (kstring_t *)calloc((size_t)n_allele, sizeof(kstring_t));
@@ -723,11 +789,11 @@ static int normalize_variant_row(duckhts_reference_entry_t *cache,
         char *alt = orig_alt[i - 1];
         if (is_symbolic_alt(alt)) {
             if (!strncmp(alt, "<DEL", 4)) {
-                int64_t rlen = has_end_pos && end_pos_in >= pos1 ? end_pos_in - pos1 + 1 : (int64_t)strlen(orig_ref);
+                int64_t rlen = record_rlen;
                 char *expanded_ref;
                 if (rlen <= 0) {
-                    set_result_passthrough(result, pos1, original_end, orig_ref, orig_alt, n_orig_alt,
-                                           "SymbolicInsufficientMetadata");
+                    if (!set_result_passthrough(result, pos1, original_end, orig_ref, orig_alt, n_orig_alt,
+                                                "SymbolicInsufficientMetadata")) goto oom;
                     free_kstring_array(als, n_allele);
                     free_kstring_array(sym, n_allele);
                     free(orig_ref);
@@ -736,7 +802,7 @@ static int normalize_variant_row(duckhts_reference_entry_t *cache,
                 }
                 expanded_ref = fetch_windowed_sequence(cache, chrom, pos1 - 1, pos1 + rlen - 2);
                 if (!expanded_ref) {
-                    set_result_passthrough(result, pos1, original_end, orig_ref, orig_alt, n_orig_alt, "MissingContig");
+                    if (!set_result_passthrough(result, pos1, original_end, orig_ref, orig_alt, n_orig_alt, "MissingContig")) goto oom;
                     free_kstring_array(als, n_allele);
                     free_kstring_array(sym, n_allele);
                     free(orig_ref);
@@ -750,18 +816,21 @@ static int normalize_variant_row(duckhts_reference_entry_t *cache,
                 if (kputsn(als[0].s, 1, &als[i]) < 0) goto oom;
             } else if (!strncmp(alt, "<DUP", 4)) {
                 char *dup_ref;
-                if (!has_svlen || svlen_in <= 0) {
-                    set_result_passthrough(result, pos1, original_end, orig_ref, orig_alt, n_orig_alt,
-                                           "SymbolicInsufficientMetadata");
+                /* As bcftools 1.25: the DUP length is the record length
+                 * less the anchor base. */
+                int64_t dup_len = record_rlen - 1;
+                if (dup_len <= 0) {
+                    if (!set_result_passthrough(result, pos1, original_end, orig_ref, orig_alt, n_orig_alt,
+                                                "SymbolicInsufficientMetadata")) goto oom;
                     free_kstring_array(als, n_allele);
                     free_kstring_array(sym, n_allele);
                     free(orig_ref);
                     free_string_array(orig_alt, n_orig_alt);
                     return 1;
                 }
-                dup_ref = fetch_windowed_sequence(cache, chrom, pos1 - 1, pos1 + svlen_in - 1);
+                dup_ref = fetch_windowed_sequence(cache, chrom, pos1 - 1, pos1 + dup_len - 1);
                 if (!dup_ref) {
-                    set_result_passthrough(result, pos1, original_end, orig_ref, orig_alt, n_orig_alt, "MissingContig");
+                    if (!set_result_passthrough(result, pos1, original_end, orig_ref, orig_alt, n_orig_alt, "MissingContig")) goto oom;
                     free_kstring_array(als, n_allele);
                     free_kstring_array(sym, n_allele);
                     free(orig_ref);
@@ -774,8 +843,8 @@ static int normalize_variant_row(duckhts_reference_entry_t *cache,
                 }
                 free(dup_ref);
             } else {
-                set_result_passthrough(result, pos1, original_end, orig_ref, orig_alt, n_orig_alt,
-                                       "UnsupportedSymbolicAllele");
+                if (!set_result_passthrough(result, pos1, original_end, orig_ref, orig_alt, n_orig_alt,
+                                            "UnsupportedSymbolicAllele")) goto oom;
                 free_kstring_array(als, n_allele);
                 free_kstring_array(sym, n_allele);
                 free(orig_ref);
@@ -787,7 +856,7 @@ static int normalize_variant_row(duckhts_reference_entry_t *cache,
         }
         symbolic_alts = 0;
         if (has_non_acgtn(alt, (int)strlen(alt))) {
-            set_result_passthrough(result, pos1, original_end, orig_ref, orig_alt, n_orig_alt, "InvalidAltAllele");
+            if (!set_result_passthrough(result, pos1, original_end, orig_ref, orig_alt, n_orig_alt, "InvalidAltAllele")) goto oom;
             free_kstring_array(als, n_allele);
             free_kstring_array(sym, n_allele);
             free(orig_ref);
@@ -796,7 +865,7 @@ static int normalize_variant_row(duckhts_reference_entry_t *cache,
         }
         if (!prepare_sequence_allele(alt, &als[i])) goto oom;
         if (als[i].l == als[0].l && strcasecmp(als[i].s, als[0].s) == 0) {
-            set_result_passthrough(result, pos1, original_end, orig_ref, orig_alt, n_orig_alt, "DuplicateAllele");
+            if (!set_result_passthrough(result, pos1, original_end, orig_ref, orig_alt, n_orig_alt, "DuplicateAllele")) goto oom;
             free_kstring_array(als, n_allele);
             free_kstring_array(sym, n_allele);
             free(orig_ref);
@@ -845,6 +914,7 @@ static int normalize_variant_row(duckhts_reference_entry_t *cache,
     return 1;
 
 oom:
+    free_norm_result(result);
     free(out_ref);
     free_string_array(out_alts, n_orig_alt);
     free_kstring_array(als, n_allele);
@@ -874,6 +944,7 @@ static void bcftools_norm_row_scalar(duckdb_function_info info,
     char *cached_fai_path = NULL;
     char *cached_gzi_path = NULL;
     duckhts_reference_entry_t *cached_entry = NULL;
+    duckhts_reference_access_t *references = duckdb_scalar_function_get_state(info);
 
     for (int i = 0; i < NORM_OUT_COUNT; i++) child_vecs[i] = duckdb_struct_vector_get_child(output, (idx_t)i);
     duckdb_list_vector_set_size(child_vecs[NORM_OUT_ALT], 0);
@@ -979,7 +1050,7 @@ static void bcftools_norm_row_scalar(duckdb_function_info info,
                 }
             }
 
-            cached_entry = get_norm_cache_entry(fasta_key, fai_key, gzi_key, &err);
+            cached_entry = get_norm_cache_entry(references, fasta_key, fai_key, gzi_key, &err);
             if (!cached_entry) {
                 duckdb_scalar_function_set_error(info, err ? err : "bcftools_norm_row: failed to load FASTA index");
                 free(err);
@@ -1104,6 +1175,7 @@ static void add_bcftools_norm_scalar(
     duckdb_scalar_function_set_return_type(fn, struct_type);
     duckdb_scalar_function_set_special_handling(fn);
     duckdb_scalar_function_set_function(fn, bcftools_norm_row_scalar);
+    duckdb_scalar_function_set_init(fn, bcftools_norm_row_init);
     duckdb_add_scalar_function_to_set(set, fn);
     duckdb_destroy_scalar_function(&fn);
 

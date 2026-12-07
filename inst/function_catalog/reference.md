@@ -383,7 +383,7 @@ Read VCF/BCF with header-typed INFO/FORMAT, typed CSQ/ANN/BCSQ annotations, samp
 Signature:
 
 ```sql
-read_bcf(path, region := NULL, index_path := NULL, tidy_format := FALSE, additional_csq_column_types := NULL, scan_mode := 'auto', decompression_threads := 0, decode_error_policy := 'null', samples := NULL, regions := NULL, include_file_offset := FALSE)
+read_bcf(path, region := NULL, index_path := NULL, tidy_format := FALSE, additional_csq_column_types := NULL, scan_mode := 'auto', decompression_threads := 0, decode_error_policy := 'null', samples := NULL, regions := NULL, include_file_offset := FALSE, duplicate_names := 'error')
 ```
 
 Returns:
@@ -391,6 +391,10 @@ Returns:
 ```
 table
 ```
+
+### Column names
+
+INFO_<key>, VEP_<field>, FORMAT_<key> (tidy) and FORMAT_<key>_<sample> (wide) keep the header spelling. VCF allows keys and sample IDs that differ only in case, and DuckDB column names ignore case; a wide name can also repeat because keys and sample IDs may contain _. duplicate_names := 'error' rejects such a schema at bind and names both columns; 'suffix' keeps the first name in header order and renames each later one to name__2, name__3. tidy_format := TRUE avoids sample collisions.
 
 ### Types
 
@@ -402,7 +406,7 @@ FILTER is VARCHAR[] in header order. PASS is [PASS], an unapplied dot is NULL, a
 
 ### Errors
 
-decode_error_policy is null, warn or error for header/payload type mismatches and oversized numeric scalars. Multiple scalar elements before vector-end padding count as malformed, including missing elements. FORMAT null/warn withholds that tag for every selected sample on the record.
+decode_error_policy is null, warn or error for header/payload type mismatches and oversized numeric scalars. Multiple scalar elements before vector-end padding count as malformed, including missing elements. FORMAT null/warn withholds that tag for every selected sample on the record. Checks are projection-aware: a text VCF field that no selected column reads is not parsed, so its syntax and decode errors are not reported; a query that selects it reports them under this policy. Read, decompression and allocation failures always error.
 
 ### Samples
 
@@ -427,6 +431,10 @@ include_file_offset := TRUE adds FILE_OFFSET UBIGINT after FILTER: the BGZF virt
 ### Threads
 
 decompression_threads controls per-file HTSlib workers, default 0; it is separate from DuckDB scan parallelism.
+
+### File access
+
+Follows SET duckhts_file_system and SET duckhts_remote_block_size; File access under read_bam states the contract.
 
 ### Examples
 
@@ -490,6 +498,10 @@ regions := STRUCT(chrom VARCHAR, start BIGINT, "end" BIGINT)[] has the same cont
 
 Exact alleles: regions plus SQL restore requested (chrom, pos, REF, ALT) alleles without changing the reader. Keep requests unchanged, plan I/O with SELECT DISTINCT chrom, pos, read with non_reference_only := false and format_fields such as ['GP','DS','HS'] so hom-ref and missing calls are returned, expand ALT with its ordinal, and join on equality: WITH alleles AS (SELECT record_index, CHROM, POS, REF, ALT AS full_alt, calls, unnest(ALT) AS match_alt, generate_subscripts(ALT, 1) AS alt_index FROM read_geno('f.bcf', regions := getvariable('p'), non_reference_only := false)) SELECT s.*, a.record_index, a.full_alt, a.alt_index, a.calls FROM requests s LEFT JOIN alleles a ON s.chrom = a.CHROM AND s.pos = a.POS AND s.ref = a.REF AND s.alt = a.match_alt. Use equality on the expanded ALT: list_contains(a.ALT, s.alt) in the join condition plans a nested-loop join. Multi-ALT records keep every ALT in file order with the matched 1-based alt_index, and a request matching two ALT slots or two physical records returns a row each. GP, DS, HS and phase are full-site values: no allele splitting, GP remapping, dosage selection, trimming, strand flip or liftover, so a shifted indel representation is not matched. An ALT-less record disappears under unnest, so diagnosing unmatched requests needs a second step; rduckhts_geno_sites() composes the complete recipe on the caller connection, labelling each request matched, allele_not_at_site, ref_mismatch or absent (position-level diagnostics only, never a fabricated genotype). record_index is scan-local; order with ORDER BY request_id, record_index, alt_index. The reader does not deduplicate requests.
 
+### File access
+
+Follows SET duckhts_file_system and SET duckhts_remote_block_size; File access under read_bam states the contract.
+
 ### Examples
 
 ```sql
@@ -516,6 +528,10 @@ Returns:
 table
 ```
 
+### File access
+
+Follows SET duckhts_file_system and SET duckhts_remote_block_size; File access under read_bam states the contract.
+
 ### Examples
 
 ```sql
@@ -524,7 +540,7 @@ SELECT * FROM read_bcf_samples('geno_calls.bcf', samples := '^S1') ORDER BY samp
 
 ## read_bam
 
-Read SAM/BAM/CRAM alignments with optional typed SAM tags, auxiliary maps and packed sequence, quality or CIGAR output.
+Read SAM/BAM/CRAM alignments with optional typed SAM tags, auxiliary tag maps or named tag columns, and packed sequence, quality or CIGAR output.
 
 Signature:
 
@@ -537,6 +553,10 @@ Returns:
 ```
 table
 ```
+
+### Tags
+
+standard_tags := TRUE returns NULL when a tag is absent or its stored type does not match the standard SAM tag type. Scalar integers accept all BAM integer widths; arrays require the standard subtype. auxiliary_tags := TRUE adds the AUXILIARY_TAGS map of the non-standard tags. auxiliary_tags := ['UR', 'UB'] instead adds one VARCHAR column per named tag, after the standard tag columns, formatted like the map value (the SAM text after TYPE:, B arrays as subtype then comma-separated values) and NULL when a record lacks the tag. It builds no map, so reading a few tags from a large file costs much less. Names must match [A-Za-z][A-Za-z0-9], at most 64, unique ignoring case, and with standard_tags := TRUE not equal to a standard tag column ignoring case, since DuckDB column names ignore case while SAM tag names do not. The strings 'true'/'false' and integers are still read as the BOOLEAN form.
 
 ### Map keys
 
@@ -552,7 +572,7 @@ FILE_OFFSET is the BGZF virtual position immediately after each compressed BAM r
 
 ### Scanning
 
-scan_mode='sequential' streams rather than using indexed count/parallel paths and rejects region. NULL/empty region means no filter; empty comma-separated items and malformed known-contig intervals error. Unknown contigs follow HTSlib's skip policy. An indexed full-file scan is split by reference across DuckDB threads and reports the index's row total to the planner as an estimate. Both need the optional per-reference statistics of a BAI or CSI: when a reference has alignments and no statistics, the scan is one sequential stream and no estimate is reported. A CRAM scan is split by reference and reports no estimate. In a region list, '.' is the whole file and '*' is the reads without coordinates. htslib locates both from the same optional statistics; for a BAM whose index lacks them, read_bam reads those two items sequentially, so the result does not depend on the index statistics.
+scan_mode='sequential' streams rather than using indexed count/parallel paths and rejects region. NULL/empty region means no filter; empty comma-separated items and malformed known-contig intervals error. Unknown contigs follow HTSlib's skip policy. An indexed full-file scan is split by reference across DuckDB threads and reports the index's row total to the planner as an estimate. In a BGZF BAM, a reference with more than 16 MiB of indexed data is also cut into up to 256 byte-balanced pieces taken from the index, so a file with one large reference still scans on several threads; each record belongs to the piece holding its start position and is returned once. DuckDB runs those pieces in parallel when the query allows it, for example an aggregate, or CREATE TABLE AS with SET preserve_insertion_order = false; with the default insertion order, a plain CREATE TABLE AS from read_bam runs on one thread. Both need the optional per-reference statistics of a BAI or CSI: when a reference has alignments and no statistics, the scan is one sequential stream and no estimate is reported. A CRAM scan is split by reference and reports no estimate. In a region list, '.' is the whole file and '*' is the reads without coordinates. htslib locates both from the same optional statistics; for a BAM whose index lacks them, read_bam reads those two items sequentially, so the result does not depend on the index statistics.
 
 ### Threads
 
@@ -565,6 +585,10 @@ A CRAM scan asks htslib only for the fields its projected columns need, and ever
 ### Limits
 
 With decompression_threads > 0, a CRAM scan that projects tag data keeps htslib's spare record buffers, which only grow: memory rises with the alignments read, toward (2 x decompression_threads + 1) slices x about 10,000 records x the largest record. A CRAM scan that decodes SEQ and QUAL with decompression_threads > 0 loads the whole reference sequence of each contig it reads. decompression_threads := 0 avoids both.
+
+### File access
+
+By default htslib opens every input, its index and the CRAM reference with its own file access. After SET duckhts_file_system = 'duckdb', every DuckHTS reader opens its inputs through the DuckDB file system of the connection, so DuckDB secrets, settings such as enable_external_access, httpfs and registered file systems apply. An error opening a data file, a BED or mask file, a chain, a summary file or a sample list ends with DuckDB's reason; these errors do not: duckhts_somalier_bam_counts, a CRAM reference given as reference, and an index_path that cannot be read, which reports that the region query needs an index. duckhts_somalier_bam_counts reads its panel_parquet in a private DuckDB instance; with 'duckdb' that instance applies the connection's enable_external_access, allowed_directories and allowed_paths, and no other setting or secret. This holds for the data file, an index_path, the index found beside the file, a FASTA with its .fai and .gzi, the reference and reference index given to an alignment reader, and the other paths a reader takes: a BED or mask file, a mate FASTQ, score summaries and region files, and a chain file. A function that follows the setting says so under File access; it is captured when the query binds, and the scalar functions bcftools_liftover, bcftools_norm_row and bcftools_munge_row capture it when the query starts. A FASTA those three open through the DuckDB file system is closed when the query ends; with htslib's file access it stays open for later queries. The route is read-only. A relative path is resolved against the working directory as DuckDB resolves it; index search and index saving never read or write the working directory. Without index_path it looks for the index beside the file only, under the names htslib uses, placed before the query string or fragment of a URL (s3 URLs keep '#' in the key): .csi then .bai for BAM and SAM, .csi then .tbi for tabix-indexed text and VCF, each appended to the name and then in place of its extension; .crai for CRAM; .csi for BCF. A candidate is the index only when htslib detects in it the format its suffix names; another file under that name is skipped. It does not save a copy of a remote index. It does not build a missing index: bcftools_liftover, bcftools_norm_row and bcftools_munge_row, which build a missing .fai with htslib's file access, fail instead with an error that names the FASTA. A CRAM reference that htslib finds through REF_PATH, REF_CACHE or the UR field of the header is read by htslib. These ignore the setting: bgunzip, bam_index, bcf_index, tabix_index and fasta_index, and everything a function writes, use htslib's file access; bgzip, and the columns_file and a summaries directory of bcftools_score, open local files with the C library, so they take no URL. The include and exclude expressions of bcftools_score read a @file sample list through the setting. While SET enable_external_access = false, every function that writes files refuses to bind with an error that names it, on either route, as DuckDB's COPY ... TO does: bgzip, bgunzip, bam_index, bcf_index, tabix_index, fasta_index, duckhts_mosdepth, duckhts_samtools_idxstats, genbank_to_fasta, and bcftools_score with log_path. allowed_directories does not govern their output paths. Any other value of the setting is an error that names the function. SET duckhts_remote_block_size = N sets the bytes htslib asks for in each read of a remote file, on either route, from 131072 to 268435456; each open handle allocates one block. The default, 0, keeps the size DuckHTS chooses by scan type: 1 MiB for a region query or a split scan and 4 MiB for a single streaming scan. With htslib's file access it applies to a path that htslib treats as remote, such as http://, https:// or s3://; through the DuckDB file system, to a path that starts with a URL scheme other than file. duckhts_somalier_bam_counts applies its remote_block_bytes parameter over this setting when the parameter is not 0, and an indexed FASTA has no block size to set. A value outside the range is an error that names the function.
 
 ### Examples
 
@@ -639,7 +663,7 @@ Build COPY SQL for read_gff() output with Parquet metadata, GFF/tabix header tex
 Signature:
 
 ```sql
-duckhts_gff_convert_parquet_sql(path, output, columns := []::VARCHAR[], region := NULL, index_path := NULL, header := NULL, header_names := []::VARCHAR[], auto_detect := NULL, column_types := []::VARCHAR[], attributes_map := FALSE, attributes_list := FALSE, attributes_pairs := FALSE, strict := FALSE, where_sql := NULL, compression := 'zstd', row_group_size := 100000, partition_by := []::VARCHAR[], include_metadata := TRUE, header_text := NULL, metadata := map([]::VARCHAR[], []::VARCHAR[]), metadata_json_file := NULL, overwrite := FALSE, write_format_version := '1')
+duckhts_gff_convert_parquet_sql(path, output, columns := []::VARCHAR[], region := NULL, index_path := NULL, attributes_map := FALSE, attributes_list := FALSE, attributes_pairs := FALSE, strict := FALSE, where_sql := NULL, compression := 'zstd', row_group_size := 100000, partition_by := []::VARCHAR[], include_metadata := TRUE, header_text := NULL, metadata := map([]::VARCHAR[], []::VARCHAR[]), metadata_json_file := NULL, overwrite := FALSE, write_format_version := '1')
 ```
 
 Returns:
@@ -708,6 +732,14 @@ Returns:
 table
 ```
 
+### Limits
+
+Uses htslib's default pileup admission limit of 8000 reads per input file, as does samtools mpileup -d 8000. At high depth, reads can be discarded before bases and qualities are emitted; this is not an uncapped depth counter. The limit is not configurable. Alignment I/O and decode failures return an error.
+
+### File access
+
+Follows SET duckhts_file_system and SET duckhts_remote_block_size; File access under read_bam states the contract.
+
 ### Examples
 
 ```sql
@@ -738,6 +770,10 @@ sequence_encoding='nt16' returns SEQUENCE UTINYINT[] using HTSlib nt16 codes ins
 
 For bgzipped FASTA, gzi_path selects a non-colocated .gzi sidecar. scan_mode='sequential' streams/counts without indexed count paths and rejects region. NULL/empty region means no filter; empty comma-separated items error.
 
+### File access
+
+Follows SET duckhts_file_system and SET duckhts_remote_block_size; File access under read_bam states the contract.
+
 ### Examples
 
 ```sql
@@ -766,11 +802,15 @@ scan_mode := 'sequential' forces full-file streaming/counting instead of index-b
 
 ### validation
 
-read_bed is a lenient reader, not a BEDv1 validator (https://samtools.github.io/hts-specs/BEDv1.pdf): it also reads UCSC track files, skipping track and browser lines, and it only rejects data lines with fewer than three tab-delimited fields. Coordinates are not checked against BEDv1: a non-integer chromStart/chromEnd reads as NULL and chromEnd < chromStart is returned as is, so filter those in SQL when strict BED is required.
+read_bed is a lenient reader, not a BEDv1 validator (https://samtools.github.io/hts-specs/BEDv1.pdf): it also reads UCSC track files, skipping empty lines and lines that start with #, track or browser, and it only rejects data lines with fewer than three tab-delimited fields. The track and browser test is a prefix match, so a data line whose chrom starts with either word is skipped too. Coordinates are not checked against BEDv1: a non-integer chromStart/chromEnd reads as NULL and chromEnd < chromStart is returned as is, so filter those in SQL when strict BED is required.
 
 ### error_policy
 
 error_policy := 'error' aborts on data lines with fewer than three tab-delimited fields; 'skip' drops those lines; 'report' emits them with NULL normal columns and adds error (VARCHAR), line_number (BIGINT, 1-based physical line including headers/comments), and raw_line (VARCHAR, without newline). Good rows have NULL error and raw_line. Report requires a full-file scan, not a region query. Non-integer numeric fields become NULL, reversed intervals remain accepted, and blank/header/track/browser lines are ignored in all modes.
+
+### File access
+
+Follows SET duckhts_file_system and SET duckhts_remote_block_size; File access under read_bam states the contract.
 
 ### Examples
 
@@ -793,6 +833,10 @@ Returns:
 ```
 table
 ```
+
+### File access
+
+Follows SET duckhts_file_system and SET duckhts_remote_block_size; File access under read_bam states the contract.
 
 ### Examples
 
@@ -1058,7 +1102,7 @@ SELECT * FROM duckhts_cgranges_overlaps('targets_idx', 'chr1', 100, 150);
 
 ## read_fastq
 
-Read single-end, paired-end, or interleaved FASTQ files with optional legacy quality decoding. By default, FASTQ qualities are interpreted as modern Phred+33 input. Use sequence_encoding := 'nt16' to return SEQUENCE as UTINYINT[] and quality_representation := 'phred' to return QUALITY as UTINYINT[] instead of VARCHAR. input_quality_encoding accepts 'phred33', 'auto', 'phred64', or 'solexa64'. scan_mode := 'sequential' forces raw streaming/counting instead of index-backed count paths.
+Read single-end, paired-end, or interleaved FASTQ files with optional legacy quality decoding. By default, FASTQ qualities are interpreted as modern Phred+33 input. Use sequence_encoding := 'nt16' to return SEQUENCE as UTINYINT[] and quality_representation := 'phred' to return QUALITY as UTINYINT[] instead of VARCHAR. input_quality_encoding accepts 'phred33', 'auto', 'phred64', or 'solexa64'. 'auto' samples up to 10,000 records per file and errors on ambiguous evidence; select an explicit encoding in that case. scan_mode := 'sequential' forces raw streaming/counting instead of index-backed count paths.
 
 Signature:
 
@@ -1071,6 +1115,10 @@ Returns:
 ```
 table
 ```
+
+### File access
+
+Follows SET duckhts_file_system and SET duckhts_remote_block_size; File access under read_bam states the contract.
 
 ### Examples
 
@@ -1102,6 +1150,10 @@ Output intervals are zero-based half-open. region uses HTSlib one-based inclusiv
 
 Full scans parallelize over nonempty contigs and region scans over merged ranges, with worker-owned handles/iterators. blocks_per_iteration controls libBigWig batching, not DuckDB worker count. Local, native remote and browser wasm reads use HTSlib hFILE transport.
 
+### File access
+
+Follows SET duckhts_file_system and SET duckhts_remote_block_size; File access under read_bam states the contract.
+
 ### Examples
 
 ```sql
@@ -1121,7 +1173,7 @@ duckhts_fastq_qc(sequence, quality [, max_cycles])
 Returns:
 
 ```
-STRUCT
+STRUCT(reads UBIGINT, bases UBIGINT, q20_bases UBIGINT, q30_bases UBIGINT, q40_bases UBIGINT, quality_sum UBIGINT, a_bases UBIGINT, c_bases UBIGINT, g_bases UBIGINT, t_bases UBIGINT, n_bases UBIGINT, other_bases UBIGINT, max_read_length UINTEGER, cycles STRUCT("cycle" UINTEGER, bases UBIGINT, quality_sum UBIGINT, a_bases UBIGINT, c_bases UBIGINT, g_bases UBIGINT, t_bases UBIGINT, n_bases UBIGINT, other_bases UBIGINT, a_quality_sum UBIGINT, c_quality_sum UBIGINT, g_quality_sum UBIGINT, t_quality_sum UBIGINT)[])
 ```
 
 ### Examples
@@ -1258,7 +1310,11 @@ Every panel site, autosomal or X/Y, is counted in the one scan. A and B are exac
 
 ### Limits and transport
 
-The private reader keeps no connection into the caller's database, so a closed database is released; it also cannot see the caller's tables, so write the panel with COPY ... TO 'panel.parquet' first (rduckhts_somalier_bam_counts does this for a panel_table). panel_parquet must be a local ordinary Parquet file: remote URLs are not read. max_sites bounds the shared panel. max_depth, max_overlap_qnames and max_region_bytes bound each active scan job; concurrent workspace can therefore grow with worker_count. remote_block_bytes, remote_cache_bytes and reference_cache_bytes apply per worker-owned handle, and zero disables that cache override. Explicit non-colocated BAM/CRAM and FASTA indexes are honored; CRAM keeps the alignment file's original @SQ lengths and does not create a default FASTA-index sidecar. overlap_policy='hileup_v0.1.0' pins encounter-order mate suppression only, while 'none' counts every retained observation. The panel reader never runs on a DuckDB worker thread: Rtools-built DuckDB hosts destroy a thread_local on freed memory when a worker that closed a DuckDB instance exits (see Runtime compatibility in the README).
+The private reader keeps no connection into the caller's database, so a closed database is released; it also cannot see the caller's tables, so write the panel with COPY ... TO 'panel.parquet' first (rduckhts_somalier_bam_counts does this for a panel_table). panel_parquet must be a local ordinary Parquet file: remote URLs are not read. With duckhts_file_system = 'duckdb' the panel is read under the connection's enable_external_access, allowed_directories and allowed_paths. max_sites bounds the shared panel. max_depth, max_overlap_qnames and max_region_bytes bound each active scan job; concurrent workspace can therefore grow with worker_count. remote_block_bytes, remote_cache_bytes and reference_cache_bytes apply per worker-owned handle, and zero disables that cache override. Explicit non-colocated BAM/CRAM and FASTA indexes are honored; CRAM keeps the alignment file's original @SQ lengths and does not create a default FASTA-index sidecar. overlap_policy='hileup_v0.1.0' pins encounter-order mate suppression only, while 'none' counts every retained observation. The panel reader never runs on a DuckDB worker thread: Rtools-built DuckDB hosts destroy a thread_local on freed memory when a worker that closed a DuckDB instance exits (see Runtime compatibility in the README).
+
+### File access
+
+Follows SET duckhts_file_system and SET duckhts_remote_block_size; File access under read_bam states the contract.
 
 ### Examples
 
@@ -1273,7 +1329,7 @@ Solve a nearest-positive-definite constrained ancestry projection from aggregate
 Signature:
 
 ```sql
-duckhts_ancestry_proportions(x_pc_major, y_pc, group_count, sum_to_one := true)
+duckhts_ancestry_proportions(x_pc_major, y_pc, group_count[, sum_to_one])
 ```
 
 Returns:
@@ -1284,7 +1340,7 @@ DOUBLE[]
 
 ### Input
 
-x_pc_major is a flat DOUBLE[] in PC-major, group-minor order for X = P^T F_ref; y_pc is a DOUBLE[] with one value per PC for (P^T f) times the shrinkage correction. Groups are ordered identically within each PC. 1 to 30 groups and 1 to 64 PCs are supported. All values must be finite. sum_to_one=true enforces nonnegative q summing to one; false allows a sum at most one. The scalar returns full-precision group proportions in input order; the R wrapper rounds displayed proportions to seven decimals after correlation gating.
+x_pc_major is a flat DOUBLE[] in PC-major, group-minor order for X = P^T F_ref; y_pc is a DOUBLE[] with one value per PC for (P^T f) times the shrinkage correction. Groups are ordered identically within each PC. 1 to 30 groups and 1 to 64 PCs are supported. All values must be finite. sum_to_one=true, the value when it is omitted, enforces nonnegative q summing to one; false allows a sum at most one. The scalar returns full-precision group proportions in input order; the R wrapper rounds displayed proportions to seven decimals after correlation gating.
 
 ### Repair
 
@@ -1368,7 +1424,7 @@ table(sample VARCHAR, chrom VARCHAR, start BIGINT, "end" BIGINT, length BIGINT, 
 
 ### Input
 
-path is a VCF/BCF with FORMAT/PL (default) or FORMAT/GT (gt_error set), read with read_bcf(tidy_format := true) on the caller's connection. af_tag names an INFO tag declared Type=Float, Number=A; its first value is the ALT allele frequency. Sites with an absent or missing tag, or a frequency of exactly 0, are skipped as bcftools roh skips them. Records with more than one ALT, no ALT, or a first ALT that is symbolic (<*>, <NON_REF>) are not analysed. samples uses read_bcf's selectors.
+path is a VCF/BCF with FORMAT/PL (default) or FORMAT/GT (gt_error set), read with read_bcf(tidy_format := true) on the caller's connection. af_tag names an INFO tag declared Type=Float, Number=A; its first value is the ALT allele frequency. Sites with an absent or missing tag, or a frequency of exactly 0, are skipped as bcftools roh skips them. A record is analysed when exactly one ALT is not the symbolic <*> or <NON_REF> allele and that ALT comes first; for example ALT [G, <*>] is analysed, and [G, T], [<*>, G] and no ALT are not. samples uses read_bcf's selectors.
 
 ### Output
 
@@ -1422,7 +1478,7 @@ table(sample VARCHAR, chrom VARCHAR, start BIGINT, "end" BIGINT, length BIGINT, 
 
 ### Input
 
-path is a VCF/BCF with FORMAT/PL (default) or FORMAT/GT (gt_error set), read with read_bcf(tidy_format := true) on the caller's connection. af_tag names an INFO tag declared Type=Float, Number=A; its first value is the ALT allele frequency. Sites with an absent or missing tag, or a frequency of exactly 0, are skipped as bcftools roh skips them. Records with more than one ALT, no ALT, or a first ALT that is symbolic (<*>, <NON_REF>) are not analysed. samples uses read_bcf's selectors.
+path is a VCF/BCF with FORMAT/PL (default) or FORMAT/GT (gt_error set), read with read_bcf(tidy_format := true) on the caller's connection. af_tag names an INFO tag declared Type=Float, Number=A; its first value is the ALT allele frequency. Sites with an absent or missing tag, or a frequency of exactly 0, are skipped as bcftools roh skips them. A record is analysed when exactly one ALT is not the symbolic <*> or <NON_REF> allele and that ALT comes first; for example ALT [G, <*>] is analysed, and [G, T], [<*>, G] and no ALT are not. samples uses read_bcf's selectors.
 
 ### Output
 
@@ -1560,7 +1616,7 @@ af_order names a column of af_table that gives the order of its lines, for examp
 
 ### Site rule
 
-In file order (read_bcf's FILE_OFFSET), as bcftools 1.23 and 1.24 do: a record whose indel class differs from the row's is passed over when the next record of the file has the same POS, on any contig and listed or not, since bcftools compares POS only; the row is an indel when any of its alleles is longer than one character, and a record is one when HTSlib's bcf_get_variant_types() sets VCF_INDEL (an MNP such as AC>GT and a complex ACG>AT are not; duckhts__htslib_is_indel(ref, alts) is the port). A record with no non-symbolic ALT, or several, claims nothing; the first remaining record claims the position, which is skipped unless that record's REF and ALT equal the row's. A claiming record whose first ALT is symbolic (<*>, <NON_REF>) is skipped too, where bcftools would decode its second allele.
+In file order (read_bcf's FILE_OFFSET), as bcftools 1.23 to 1.25 do: a record whose indel class differs from the row's is passed over when the next record of the file has the same POS, on any contig and listed or not, since bcftools compares POS only; the row is an indel when any of its alleles is longer than one character, and a record is one when HTSlib's bcf_get_variant_types() sets VCF_INDEL (an MNP such as AC>GT and a complex ACG>AT are not; duckhts__htslib_is_indel(ref, alts) is the port). A record with no non-symbolic ALT, or several, claims nothing; the first remaining record claims the position, which is skipped unless that record's REF and ALT equal the row's. A claiming record whose first ALT is symbolic (<*>, <NON_REF>) is skipped too, where bcftools would decode its second allele.
 
 ### Input
 
@@ -1614,7 +1670,7 @@ af_order names a column of af_table that gives the order of its lines, for examp
 
 ### Site rule
 
-In file order (read_bcf's FILE_OFFSET), as bcftools 1.23 and 1.24 do: a record whose indel class differs from the row's is passed over when the next record of the file has the same POS, on any contig and listed or not, since bcftools compares POS only; the row is an indel when any of its alleles is longer than one character, and a record is one when HTSlib's bcf_get_variant_types() sets VCF_INDEL (an MNP such as AC>GT and a complex ACG>AT are not; duckhts__htslib_is_indel(ref, alts) is the port). A record with no non-symbolic ALT, or several, claims nothing; the first remaining record claims the position, which is skipped unless that record's REF and ALT equal the row's. A claiming record whose first ALT is symbolic (<*>, <NON_REF>) is skipped too, where bcftools would decode its second allele.
+In file order (read_bcf's FILE_OFFSET), as bcftools 1.23 to 1.25 do: a record whose indel class differs from the row's is passed over when the next record of the file has the same POS, on any contig and listed or not, since bcftools compares POS only; the row is an indel when any of its alleles is longer than one character, and a record is one when HTSlib's bcf_get_variant_types() sets VCF_INDEL (an MNP such as AC>GT and a complex ACG>AT are not; duckhts__htslib_is_indel(ref, alts) is the port). A record with no non-symbolic ALT, or several, claims nothing; the first remaining record claims the position, which is skipped unless that record's REF and ALT equal the row's. A claiming record whose first ALT is symbolic (<*>, <NON_REF>) is skipped too, where bcftools would decode its second allele.
 
 ### Input
 
@@ -2177,7 +2233,7 @@ duckhts_somalier_relatedness(sketch_a, sketch_b, max_sites)
 Returns:
 
 ```
-STRUCT
+STRUCT(sample_a VARCHAR, sample_b VARCHAR, assembly VARCHAR, panel_sha256 VARCHAR, method_version VARCHAR, status VARCHAR, site_count UBIGINT, jointly_called UBIGINT, ibs0 UBIGINT, ibs2 UBIGINT, shared_hets UBIGINT, het_ab UBIGINT, shared_hom_b UBIGINT, het_count_a UBIGINT, het_count_b UBIGINT, hom_b_count_a UBIGINT, hom_b_count_b UBIGINT, callable_hom_count_a UBIGINT, callable_hom_count_b UBIGINT, matching_hom_count UBIGINT, middling_balance_count_a UBIGINT, middling_balance_count_b UBIGINT, unavailable_count_a UBIGINT, unavailable_count_b UBIGINT, relatedness DOUBLE, inferred_hom_concordance DOUBLE, raw_hom_b_concordance DOUBLE, p_middling_a DOUBLE, p_middling_b DOUBLE, adjusted_concordance DOUBLE)
 ```
 
 ### Results
@@ -2224,7 +2280,7 @@ Each sketch is content-checked once and the pairs are compared from the checked 
 
 ### Limits
 
-The output has N(N-1)/2 rows for N samples. max_pairs must be a positive, finite whole number; a relation with more pairs than max_pairs is an error before any pair is compared. The default, 50,000,000, is 400 times the pairs of 500 samples. Memory model for N sketches of S sites, each with three masks of ceil(S/64) 64-bit words: the checked sketches form one list in sample_id order, which the query holds in a few shared copies. Each thread copies the list once for each chunk of blocks it scans and reads both sketches of every pair of that chunk in place from its copy. The workspace of a thread is therefore one copy of the list plus fixed 2,048-row vectors of pair indexes and results: it grows with N times S, not with the pairs, and the pair indexes are never collected. See benchmarks/benchmark_somalier_cohort_scaling.md for measured time and memory.
+The output has N(N-1)/2 rows for N samples. max_pairs must be a positive, finite whole number; a relation with more pairs than max_pairs is an error before any pair is compared. The default, 50,000,000, admits a cohort of up to 10,000 samples (49,995,000 pairs). Memory model for N sketches of S sites, each with three masks of ceil(S/64) 64-bit words: the checked sketches form one list in sample_id order, which the query holds in a few shared copies. Each thread copies the list once for each chunk of blocks it scans and reads both sketches of every pair of that chunk in place from its copy. The workspace of a thread is therefore one copy of the list plus fixed 2,048-row vectors of pair indexes and results: it grows with N times S, not with the pairs, and the pair indexes are never collected. See benchmarks/benchmark_somalier_cohort_scaling.md for measured time and memory.
 
 ### Examples
 
@@ -2288,7 +2344,7 @@ The struct retains sample, panel and frequency identities, method and numerical 
 
 ### Limits
 
-A+B depth must not exceed 1,000,000. Distinct measured depths are certified once per call; max_threshold_work bounds their cumulative exact recurrence and continued-fraction steps and is at most 100,000,000. Exhaustion errors without publishing a partial result. sample_id, assembly and panel region are each limited to 1,024 bytes. Input order and parallel aggregate reduction order do not change the estimate.
+A+B depth must not exceed 1,000,000. Distinct measured depths are certified once per call; max_threshold_work bounds their cumulative exact recurrence and continued-fraction steps and is at most 100,000,000. The step count for one depth depends on the precision of the C long double type (depth 200 takes 213 steps on x86-64 and 251 on aarch64), so a budget set close to a workload may pass on one platform and fail on another; the certified thresholds are the same. Exhaustion errors without publishing a partial result. sample_id, assembly and panel region are each limited to 1,024 bytes. Input order and parallel aggregate reduction order do not change the estimate.
 
 ### Compatibility
 
@@ -2404,6 +2460,10 @@ Returns:
 table
 ```
 
+### File access
+
+Follows SET duckhts_file_system and SET duckhts_remote_block_size; File access under read_bam states the contract.
+
 ### Examples
 
 ```sql
@@ -2417,7 +2477,7 @@ Read GFF annotations with optional parsed attributes, strict GFF3 validation and
 Signature:
 
 ```sql
-read_gff(path, header_names := NULL, header := FALSE, column_types := NULL, auto_detect := FALSE, attributes_map := FALSE, attributes_list := FALSE, attributes_pairs := FALSE, attributes := []::VARCHAR[], strict := FALSE, region := NULL, index_path := NULL, scan_mode := 'auto')
+read_gff(path, attributes_map := FALSE, attributes_list := FALSE, attributes_pairs := FALSE, attributes := []::VARCHAR[], strict := FALSE, region := NULL, index_path := NULL, scan_mode := 'auto')
 ```
 
 Returns:
@@ -2442,6 +2502,10 @@ attributes := ['Parent', 'ID'] appends VARCHAR columns named for the requested k
 
 Comma-separated indexed regions emit each row once across overlaps. scan_mode='sequential' streams/counts instead of using indexed count paths and rejects region. NULL/empty region means no filter; empty comma-separated items and malformed known-contig intervals error. Unknown contigs follow HTSlib's skip policy.
 
+### File access
+
+Follows SET duckhts_file_system and SET duckhts_remote_block_size; File access under read_bam states the contract.
+
 ### Examples
 
 ```sql
@@ -2455,7 +2519,7 @@ Read GTF annotations with optional parsed attributes and indexed region selectio
 Signature:
 
 ```sql
-read_gtf(path, header_names := NULL, header := FALSE, column_types := NULL, auto_detect := FALSE, attributes_map := FALSE, attributes_list := FALSE, attributes_pairs := FALSE, attributes := []::VARCHAR[], region := NULL, index_path := NULL, scan_mode := 'auto')
+read_gtf(path, attributes_map := FALSE, attributes_list := FALSE, attributes_pairs := FALSE, attributes := []::VARCHAR[], region := NULL, index_path := NULL, scan_mode := 'auto')
 ```
 
 Returns:
@@ -2479,6 +2543,10 @@ attributes := ['gene_id', 'transcript_id'] appends VARCHAR columns named for the
 ### Scanning
 
 Comma-separated indexed regions emit each row once across overlaps. scan_mode='sequential' streams/counts instead of using indexed count paths and rejects region. NULL/empty region means no filter; empty comma-separated items and malformed known-contig intervals error. Unknown contigs follow HTSlib's skip policy.
+
+### File access
+
+Follows SET duckhts_file_system and SET duckhts_remote_block_size; File access under read_bam states the contract.
 
 ### Examples
 
@@ -2512,7 +2580,7 @@ seqname is VERSION, else ACCESSION, else the LOCUS name; a segment on a remote a
 
 ### Attributes
 
-Synthesized GFF3 keys ID, Name and Parent accompany the original qualifiers. ID is gene-<locus_tag> for genes and <key>-<n> otherwise, with n the feature's 0-based position in the file. Parent links a feature to the gene sharing its /locus_tag (or /gene) anywhere in the record. Repeated qualifiers become one key with comma-joined values, valueless qualifiers read 'true', and ; = & , % are percent-encoded. attributes_map := TRUE adds the same pairs as a MAP.
+Synthesized GFF3 keys ID, Name and Parent accompany the original qualifiers. ID is gene-<locus> for genes, where locus is /locus_tag or else /gene, and <key>-<n> otherwise, with n the feature's 0-based position in the file. Parent links a feature to the gene sharing its /locus_tag (or /gene) anywhere in the record. Repeated qualifiers become one key with comma-joined values, valueless qualifiers read 'true', and ; = & , %, bytes below 0x20 and 0x7f are percent-encoded. attributes_map := TRUE adds the same pairs as a MAP.
 
 ### Missing keys
 
@@ -2525,6 +2593,10 @@ attributes := ['gene', 'product'] appends VARCHAR columns named for the requeste
 ### Errors
 
 Records stream one at a time, so memory follows the largest record. A record without a terminating //, a FEATURES table with no sequence section, a malformed location, an unsupported location form (one-of, gap, bond, nested join/order, a.b), an origin-spanning span on a linear record, or a /codon_start outside 1..3 is an error naming the feature and line. Table layout and these rules follow BioPython's GenBank scanner, and test/scripts/genbank_oracle_test.py diffs the reader against it.
+
+### File access
+
+Follows SET duckhts_file_system and SET duckhts_remote_block_size; File access under read_bam states the contract.
 
 ### Examples
 
@@ -2560,6 +2632,10 @@ Records are written under the same name read_genbank reports as seqname, so feat
 
 output_path defaults to path with .fa appended. The FASTA is written to a temporary file beside output_path and renamed into place only after the input has been read to a clean end, so a failure never leaves a partial output and an existing file is never lost; with overwrite := FALSE an existing output is an error. Records without an ORIGIN block are skipped; zero written records is an error. line_width must be at least 1.
 
+### File access
+
+The input follows SET duckhts_file_system and SET duckhts_remote_block_size; the output is written by this process. File access under read_bam states the contract.
+
 ### Examples
 
 ```sql
@@ -2585,6 +2661,10 @@ table
 ### Scanning
 
 Comma-separated indexed regions emit each row once across overlaps. scan_mode='sequential' streams/counts instead of using indexed count paths and rejects region. NULL/empty region means no filter; empty comma-separated items and malformed known-contig intervals error. Unknown contigs follow HTSlib's skip policy.
+
+### File access
+
+Follows SET duckhts_file_system and SET duckhts_remote_block_size; File access under read_bam states the contract.
 
 ### Examples
 
@@ -2686,6 +2766,10 @@ Returns:
 table
 ```
 
+### Limits
+
+min_shift must be between 0 and 30, inclusive; invalid values are rejected during binding.
+
 ### Execution
 
 The index is built during query execution, once per execution. Binding, PREPARE, and EXPLAIN without ANALYZE write no file, so a missing or unreadable input is an execution error. Each execution rebuilds the index.
@@ -2712,9 +2796,17 @@ Returns:
 table
 ```
 
+### Limits
+
+min_shift must be between 0 and 30, inclusive; invalid values are rejected during binding.
+
 ### Execution
 
 The index is built during query execution, once per execution. Binding, PREPARE, and EXPLAIN without ANALYZE write no file, so a missing or unreadable input is an execution error. Each execution rebuilds the index.
+
+### Defaults
+
+When min_shift is omitted or NULL it is 14 for a path ending in .bcf, which builds a CSI index, and 0 otherwise, which builds a TBI index. index_path defaults to path plus .csi or .tbi to match.
 
 ### Examples
 
@@ -2737,6 +2829,10 @@ Returns:
 ```
 table
 ```
+
+### Limits
+
+min_shift must be between 0 and 30, inclusive; invalid values are rejected during binding.
 
 ### Execution
 
@@ -2834,6 +2930,10 @@ Counts are over the whole file, not grouped by read group or sample. reference s
 
 duckhts_bam_insert_size_counts_sql composes projected read_bam, flag predicates and packed-CIGAR lengths in SQL. benchmarks/benchmark_insert_size_counts.md records both arms against riker; native takes the unsuffixed name by measurement. Native BAM misses the declared 1x targets at 1, 4 and 8 threads; native CRAM meets all four. Both arms remain public and face the same targets.
 
+### File access
+
+Follows SET duckhts_file_system and SET duckhts_remote_block_size; File access under read_bam states the contract.
+
 ### Examples
 
 ```sql
@@ -2898,9 +2998,17 @@ Returns:
 table
 ```
 
+### Execution
+
+The scan runs when the query executes, not at bind: binding checks only that the file opens and a requested chrom exists, so EXPLAIN and PREPARE read no alignments and a prepared statement returns the same bins at every execution. With an index, DuckDB worker threads claim one reference each, heaviest first, so SET threads bounds the parallelism; the reads without coordinates are one more claim. Streaming deduplication instead uses one worker visiting selected references in header order. Without an index the file is one sequential scan. Streaming deduplication preserves previous position and mate position across selected references, including empty references, and updates this state before applying the MAPQ threshold.
+
 ### Unmapped records
 
 include_unmapped := TRUE appends one synthetic row with chrom = '*' for no-coordinate records, even when no such records are present; start, end and bin_id are NULL. The default FALSE omits this row. SAM-flag filters, MAPQ filtering and flag-based duplicate removal apply to these records; streaming duplicate removal is not applied to them. Reference-GC fields are NULL for this row.
+
+### File access
+
+Follows SET duckhts_file_system and SET duckhts_remote_block_size; File access under read_bam states the contract.
 
 ### Examples
 
@@ -2930,7 +3038,7 @@ bins_table is a caller-named table or view with one row per sample and bin: samp
 
 ### Model
 
-A bin's read rate is reads / (end - start). Its GC stratum is floor(gc / gc_step). The training bins of a sample are its autosomal bins that pass the bin rules, have at least one read and a read rate inside the outlier_quantile and 1 - outlier_quantile quantiles of those bins' rates. expected is the bin's length times the median rate of the training bins of its sample and stratum, scaled so that the median ratio of the sample's kept positive-read autosomal bins is 1. Empty bins do not set this scale and retain zero ratios when their bin and stratum rules pass. ratio = reads / expected is then about 1 for two copies, 0.5 for one and 1.5 for three; log2_ratio is NULL for a bin without reads. Autosomal means a contig whose duckhts_contig_key is not X, Y or MT. The strata are fitted on the sample's own autosomal bins, so a change that holds a large share of the training bins of some GC strata is partly absorbed by the correction: correct a whole genome rather than a few chromosomes (on five chromosomes, a planted chr18 gain was recovered at 0.6 to 0.7 of its size; benchmarks/benchmark_depth_fraction.md), or give the estimators expected counts from a reference panel instead.
+A bin's read rate is reads / (end - start). Its GC stratum is floor(gc / gc_step). The training bins of a sample are its autosomal bins that pass the bin rules, have at least one read and a read rate inside the outlier_quantile and 1 - outlier_quantile quantiles of those bins' rates. expected is the bin's length times the median rate of the training bins of its sample and stratum, scaled so that the median ratio of the sample's positive-read autosomal bins that pass the bin and stratum rules is 1; max_ratio is applied after this scale, so high_ratio bins count toward the median. Empty bins do not set this scale and retain zero ratios when their bin and stratum rules pass. ratio = reads / expected is then about 1 for two copies, 0.5 for one and 1.5 for three; log2_ratio is NULL for a bin without reads. Autosomal means a contig whose duckhts_contig_key is not X, Y or MT. The strata are fitted on the sample's own autosomal bins, so a change that holds a large share of the training bins of some GC strata is partly absorbed by the correction: correct a whole genome rather than a few chromosomes (on five chromosomes, a planted chr18 gain was recovered at 0.6 to 0.7 of its size; benchmarks/benchmark_depth_fraction.md), or give the estimators expected counts from a reference panel instead.
 
 ### Kept bins
 
@@ -3270,6 +3378,10 @@ The contig names of the alignment header, the reference and the mask are compare
 
 One worker. Memory does not grow with the alignments read: 36.5 MB of counters, one reference window of 1 MiB with its mask, the alignment in hand and the longest mask line read, plus htslib's state for the file. For CRAM that includes the reference of the slice being decoded; a slice over a sparse region can span many megabases. A cycle above 1000 is counted as 1000 and a base quality above 93 as 93. The window moves along an alignment that reaches past it, so no alignment needs more reference in memory; an alignment with a reference skip of more than 1 MiB fetches a window on each side of the skip, and many such alignments are slow. Alignments are expected in coordinate order; an unsorted file is counted correctly but fetches a reference window for each alignment.
 
+### File access
+
+Follows SET duckhts_file_system and SET duckhts_remote_block_size; File access under read_bam states the contract.
+
 ### Examples
 
 ```sql
@@ -3308,6 +3420,10 @@ Each reference position where both mates of a pair have an aligned base (CIGAR M
 
 One worker. The counters are fixed at 1.2 MB, and a base quality above 93 is counted as 93. The first mate of a pair is held until its mate arrives, with its name, CIGAR, sequence and qualities: about 400 bytes plus 1.5 bytes per read base and 4 bytes per CIGAR operation. A held mate whose mate start the scan has passed without a match is dropped, and a change of contig drops every held mate. Mates are matched by read name. A record that has the name of a held mate but does not pair with it is left out, and the held mate stays held for its own mate. SAM gives one name to one template, so such a record occurs only in a malformed file. More than max_pending (1 to 100,000,000) mates held at once is an error that names the limit. Held entries are reused but kept until the scan ends, so held memory is at most max_pending times the size of the longest alignment held, and in practice follows the most mates held at once.
 
+### File access
+
+Follows SET duckhts_file_system and SET duckhts_remote_block_size; File access under read_bam states the contract.
+
 ### Examples
 
 ```sql
@@ -3321,7 +3437,7 @@ Compute samtools coverage-like regional summaries for BAM or CRAM input over a B
 Signature:
 
 ```sql
-duckhts_bam_bed_coverage(path, bed_path, reference := NULL, index_path := NULL, bed_index_path := NULL, mapq := 0, min_baseq := 0, min_read_len := 0, require_flags := 0, exclude_flags := 1796, min_depth := 1, max_depth := 1000000, decompression_threads := 0, fragment_mode := FALSE, strand_outputs := TRUE, processing_threads := 0)
+duckhts_bam_bed_coverage(path, bed_path, reference := NULL, index_path := NULL, mapq := 0, min_baseq := 0, min_read_len := 0, require_flags := 0, exclude_flags := 1796, min_depth := 1, max_depth := 1000000, decompression_threads := 0, strand_outputs := TRUE)
 ```
 
 Returns:
@@ -3329,6 +3445,14 @@ Returns:
 ```
 table
 ```
+
+### Execution
+
+The BED file and the alignments are read when the query executes, not at bind, so EXPLAIN and PREPARE read neither and a prepared statement reflects the files as they are at each execution. Errors in either input are execution errors.
+
+### File access
+
+Follows SET duckhts_file_system and SET duckhts_remote_block_size; File access under read_bam states the contract.
 
 ### Examples
 
@@ -3366,7 +3490,11 @@ Default fast_mode=FALSE uses CIGAR-aware coverage and mate-overlap correction. f
 
 ### Threads
 
-processing_threads=0 is sequential; positive values select parallel contig-worker count.
+processing_threads of 0 or 1 processes contigs sequentially; a value above 1 is the number of parallel contig workers.
+
+### File access
+
+The input follows SET duckhts_file_system and SET duckhts_remote_block_size; the output is written by this process. File access under read_bam states the contract.
 
 ### Examples
 
@@ -3394,6 +3522,10 @@ table
 
 The output is written during query execution. Binding, PREPARE, and EXPLAIN without ANALYZE write no file. Each execution enforces overwrite, so a repeated execution without overwrite fails and keeps the earlier output.
 
+### File access
+
+The input follows SET duckhts_file_system and SET duckhts_remote_block_size; the output is written by this process. File access under read_bam states the contract.
+
 ### Examples
 
 ```sql
@@ -3420,6 +3552,10 @@ table
 
 key_values leaves out a pair whose key is not valid UTF-8, since a MAP key cannot be NULL; a value that is not valid UTF-8 is NULL.
 
+### File access
+
+Follows SET duckhts_file_system and SET duckhts_remote_block_size; File access under read_bam states the contract.
+
 ### Examples
 
 ```sql
@@ -3442,6 +3578,10 @@ Returns:
 table
 ```
 
+### File access
+
+Follows SET duckhts_file_system and SET duckhts_remote_block_size; File access under read_bam states the contract.
+
 ### Examples
 
 ```sql
@@ -3463,6 +3603,10 @@ Returns:
 ```
 table
 ```
+
+### File access
+
+Follows SET duckhts_file_system and SET duckhts_remote_block_size; File access under read_bam states the contract.
 
 ### Examples
 
@@ -3510,7 +3654,7 @@ UBIGINT
 
 ### Chromosome code
 
-The chromosome part of a VariantKey is a code of the upstream format, not a contig key. A leading chr is removed in any letter case. An all-digit name becomes its number modulo 256, with no range check, so 257 shares the code of 1. X, Y, and M or MT, in any letter case, become 23, 24 and 25, so 25 and MT share a code. Any other name has no code, and neither has a number that comes to 0: variantkey() and regionkey() return NULL for it, so scaffolds and accessions have no key rather than a shared one. Use duckhts_contig_key() to join on contig names.
+The chromosome part of a VariantKey is a code of the upstream format, not a contig key. A leading chr is removed in any letter case. An all-digit name must have a value from 1 through 31 to fit the upstream five-bit field; other numeric names return NULL instead of wrapping. X, Y and M, in any letter case, become 23, 24 and 25, and so do their two-letter forms with a final T (XT, YT, MT), an upstream rule; 25 and MT therefore share a code. Any other name has no code, and neither does 0: variantkey() and regionkey() return NULL for it, so scaffolds and accessions have no key rather than a shared one. Use duckhts_contig_key() to join on contig names.
 
 ### Examples
 
@@ -3663,7 +3807,7 @@ decode_variantkey(vk)
 Returns:
 
 ```
-STRUCT
+STRUCT(chrom_code UTINYINT, pos0 UINTEGER, refalt_code UINTEGER)
 ```
 
 ### Examples
@@ -3685,7 +3829,7 @@ reverse_variantkey(vk)
 Returns:
 
 ```
-STRUCT
+STRUCT(chrom VARCHAR, chrom_code UTINYINT, pos BIGINT, pos0 UINTEGER, "ref" VARCHAR, alt VARCHAR, refalt_code UINTEGER, reversible BOOLEAN)
 ```
 
 ### Examples
@@ -3707,7 +3851,7 @@ variantkey_range(chrom, pos_min, pos_max)
 Returns:
 
 ```
-STRUCT
+STRUCT(min UBIGINT, max UBIGINT)
 ```
 
 ### Examples
@@ -3718,12 +3862,12 @@ SELECT variantkey_hex((variantkey_range('1', 100, 100)).min), variantkey_hex((va
 
 ## regionkey
 
-Encode a genomic interval as an official RegionKey-compatible 64-bit unsigned integer. Start and end use 0-based half-open interval semantics, matching BED-style coordinates; strand accepts -1, 0, or 1.
+Encode a genomic interval as an official RegionKey-compatible 64-bit unsigned integer. Start and end use 0-based half-open interval semantics, matching BED-style coordinates; strand accepts -1, 0, or 1, and is 0 when omitted.
 
 Signature:
 
 ```sql
-regionkey(chrom, start, end, strand := 0)
+regionkey(chrom, start, end[, strand])
 ```
 
 Returns:
@@ -3905,7 +4049,7 @@ decode_regionkey(rk)
 Returns:
 
 ```
-STRUCT
+STRUCT(chrom_code UTINYINT, "start" UINTEGER, "end" UINTEGER, strand_code UTINYINT)
 ```
 
 ### Examples
@@ -3927,7 +4071,7 @@ reverse_regionkey(rk)
 Returns:
 
 ```
-STRUCT
+STRUCT(chrom VARCHAR, chrom_code UTINYINT, "start" UINTEGER, "end" UINTEGER, strand TINYINT, strand_code UTINYINT)
 ```
 
 ### Examples
@@ -3951,6 +4095,10 @@ Returns:
 ```
 UBIGINT
 ```
+
+### Limits
+
+size must be between 0 and 2^32-1 inclusive; values outside that range return NULL.
 
 ### Examples
 
@@ -4067,12 +4215,20 @@ bcftools_liftover(chrom, pos, ref, alt, chain_path, dst_fasta_ref, src_fasta_ref
 Returns:
 
 ```
-STRUCT
+STRUCT(src_chrom VARCHAR, src_pos BIGINT, src_ref VARCHAR, src_alt VARCHAR, dest_chrom VARCHAR, dest_pos BIGINT, dest_end BIGINT, dest_ref VARCHAR, dest_alt VARCHAR, mapped BOOLEAN, reverse_complemented BOOLEAN, swap INTEGER, reject_reason VARCHAR, note VARCHAR)
 ```
 
 ### Contig names
 
 Input names and chain source names are compared after one rule: a leading chr is removed in any letter case; M, MT and 26 become MT; 23, 25, X, XY, XX, PAR1 and PAR2 become X; 24 and Y become Y. A lifted record carries the first name that the destination FASTA index has among: the chain's destination name; that name with chr added or removed; its form under the rule above, without and with chr; and for the mitochondrion MT, chrM and M. A FASTA that holds two of these names is not an error. A mitochondrial record that passes through without lifting takes the first of chrM, MT and M that the destination FASTA has.
+
+### File access
+
+Follows SET duckhts_file_system and SET duckhts_remote_block_size; File access under read_bam states the contract.
+
+### Evaluation
+
+The function is volatile: DuckDB evaluates it when the query runs, never while it plans, so PREPARE and EXPLAIN read no file and build no index. DuckDB evaluates each written call, so read several fields from one call in a subquery instead of repeating the call.
 
 ### Examples
 
@@ -4117,31 +4273,77 @@ Normalize one variant against FASTA with bcftools/vt-style left alignment.
 Signature:
 
 ```sql
-bcftools_norm_row(chrom, pos, ref, alt, fasta_ref, end_pos := NULL, svlen := NULL, fasta_index_path := NULL, gzi_path := NULL)
+bcftools_norm_row(chrom, pos, ref, alt, fasta_ref, end_pos, svlen, fasta_index_path, gzi_path)
 ```
 
 Returns:
 
 ```
-STRUCT
+STRUCT(pos_normed BIGINT, end_pos_normed BIGINT, ref_normed VARCHAR, alt_normed VARCHAR[], normed BOOLEAN, norm_status VARCHAR)
 ```
+
+### Arguments
+
+All nine arguments are positional and required. DuckDB ignores a `name :=` label on a scalar argument and binds the value by position, so pass NULL for an unused end_pos, svlen, fasta_index_path or gzi_path. A NULL index path lets htslib find the index next to fasta_ref.
 
 ### Input
 
-alt accepts comma-delimited VARCHAR or VARCHAR[]. Symbolic `<DEL>` may use end_pos; `<DUP>` may use svlen.
+alt accepts comma-delimited VARCHAR or VARCHAR[]. A symbolic `<DEL>` or `<DUP>` takes its length as htslib 1.25 does: the longest of REF, the span to end_pos and |svlen| + 1, where svlen applies when an ALT is `<DEL>`, `<DUP>`, `<INV>` or `<CNV>`.
 
 ### Output
 
-Return pos_normed, end_pos_normed, ref_normed, alt_normed (always VARCHAR[]), nullable normed and norm_status. gVCF `<NON_REF>`/`<*>` reference blocks pass through with GVCFReferenceBlock. Mixed real/gVCF-symbolic rows normalize real alleles while preserving symbolic alleles and supplied reference-block END.
+Return pos_normed, end_pos_normed, ref_normed, alt_normed (always VARCHAR[]), nullable normed and norm_status. gVCF `<NON_REF>`/`<*>` reference blocks pass through with GVCFReferenceBlock. Mixed real/gVCF-symbolic rows normalize real alleles while preserving symbolic alleles and supplied reference-block END. Rows containing a spanning-deletion `*` pass through with SpanningDeletion and NULL normed. Apart from that gVCF case, a row with more than one ALT and a symbolic ALT passes through with SymbolicAllele, as bcftools 1.25 does not realign it. A mate breakend (`[` or `]`) or single breakend (`A.`, `.A`) passes through with Breakend. An IUPAC code in the FASTA reads as the first base it stands for. REF-only rows require a valid REF matching the FASTA before returning RefOnly.
 
 ### Contig names
 
 The reference sequence of a record is looked up in the FASTA index under, in order: the record's name; the name without chr (any letter case), or with chr added when it has none; and for M, MT or chrM also MT, chrM and M. The first name that the index has is used. A FASTA that holds both 1 and chr1 is not an error.
 
+### File access
+
+Follows SET duckhts_file_system and SET duckhts_remote_block_size; File access under read_bam states the contract.
+
+### Evaluation
+
+DuckDB evaluates identical calls in one query once, and evaluates a call whose arguments are all constants while it plans the query: PREPARE and EXPLAIN of such a call read the FASTA and, with duckhts_file_system = 'htslib', build a missing .fai.
+
 ### Examples
 
 ```sql
 SELECT nr.pos_normed, nr.ref_normed, nr.alt_normed FROM (SELECT bcftools_norm_row('chr1', 100, 'AC', 'A', 'ref.fa', NULL::BIGINT, NULL::BIGINT, NULL, NULL) AS nr);
+```
+
+## duckhts_alt_to_list
+
+Return a VCF ALT field as a list of alleles, splitting a comma-delimited VARCHAR or passing a VARCHAR[] through.
+
+Signature:
+
+```sql
+duckhts_alt_to_list(alt)
+```
+
+Returns:
+
+```
+VARCHAR[]
+```
+
+### Input
+
+alt is VARCHAR or VARCHAR[]. A VARCHAR is split on every comma with no trimming, so an empty item stays an empty string. The missing ALT `.` returns an empty list. A NULL alt returns NULL; a NULL list element stays NULL.
+
+### Use
+
+duckhts_bcftools_norm uses it to give VARCHAR and VARCHAR[] ALT columns one list shape before UNNEST.
+
+### Examples
+
+```sql
+SELECT duckhts_alt_to_list('A,<DEL>,T');
+```
+
+```sql
+SELECT duckhts_alt_to_list(ALT) AS alts FROM read_bcf('cohort.vcf.gz') LIMIT 5;
 ```
 
 ## duckhts_bcftools_norm
@@ -4210,6 +4412,10 @@ log_path writes per-PRS loaded/matched/allele-mismatch/duplicate-marker counts.
 
 Chromosome names of the summary statistics are looked up in the genotype VCF header as the upstream plugin does, in this order: the exact name; the name without a lowercase chr prefix; chr plus a name of at most two characters; 23, 25, XY, XX, PAR1 and PAR2 as X or chrX; 24 as Y or chrY; 26, MT and chrM as MT or chrM. The lookup is case-sensitive, and M alone does not find MT. A marker whose chromosome is not found is skipped without an error.
 
+### File access
+
+Follows SET duckhts_file_system and SET duckhts_remote_block_size; File access under read_bam states the contract.
+
 ### Examples
 
 ```sql
@@ -4231,23 +4437,35 @@ Normalize one summary-statistics row into GWAS-VCF-style fields (chrom/pos/ref/a
 Signature:
 
 ```sql
-bcftools_munge_row(chrom, pos, a1, a2, id, p, z, or, beta, n, n_cas, n_con, info, frq, se, lp, ac, neff, neffdiv2, het_i2, het_p, het_lp, dire, fasta_ref, iffy_tag := 'IFFY', mismatch_tag := 'REF_MISMATCH', ns := NULL, nc := NULL, ne := NULL)
+bcftools_munge_row(chrom, pos, a1, a2, id, p, z, or, beta, n, n_cas, n_con, info, frq, se, lp, ac, neff, neffdiv2, het_i2, het_p, het_lp, dire, fasta_ref, iffy_tag, mismatch_tag, ns, nc, ne)
 ```
 
 Returns:
 
 ```
-STRUCT
+STRUCT(chrom VARCHAR, pos BIGINT, id VARCHAR, "ref" VARCHAR, alt VARCHAR, alleles_swapped BOOLEAN, "filter" VARCHAR, ns DOUBLE, ez DOUBLE, nc DOUBLE, es DOUBLE, se DOUBLE, lp DOUBLE, af DOUBLE, ac DOUBLE, ne DOUBLE, si DOUBLE, i2 DOUBLE, cq DOUBLE, ed VARCHAR)
 ```
+
+### Arguments
+
+All 29 arguments are positional and required. DuckDB ignores a `name :=` label on a scalar argument and binds the value by position, so pass NULL for an unused argument. NULL iffy_tag and mismatch_tag select IFFY and REF_MISMATCH. NULL ns, nc and ne keep the values derived from the row; a non-NULL value replaces them. duckhts_munge maps source columns to these positions.
 
 ### Contig names
 
 The reference sequence of a record is looked up in the FASTA index under, in order: the record's name; the name without chr (any letter case), or with chr added when it has none; and for M, MT or chrM also MT, chrM and M. The first name that the index has is used. A FASTA that holds both 1 and chr1 is not an error.
 
+### File access
+
+Follows SET duckhts_file_system and SET duckhts_remote_block_size; File access under read_bam states the contract.
+
+### Evaluation
+
+The function is volatile: DuckDB evaluates it when the query runs, never while it plans, so PREPARE and EXPLAIN read no file and build no index. DuckDB evaluates each written call, so read several fields from one call in a subquery instead of repeating the call.
+
 ### Examples
 
 ```sql
-SELECT (bcftools_munge_row('chr1', 12345, 'A', 'G', 'rs1', 0.01, NULL, NULL, 0.12, 1000, NULL, NULL, NULL, 0.3, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, 'ref.fa')).ref;
+SELECT (bcftools_munge_row('chr1', 12345, 'A', 'G', 'rs1', 0.01, NULL, NULL, 0.12, 1000, NULL, NULL, NULL, 0.3, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, 'ref.fa', NULL, NULL, NULL, NULL, NULL)).ref;
 ```
 
 ## duckhts_munge
@@ -4557,7 +4775,7 @@ sam_flag_bits(flag)
 Returns:
 
 ```
-STRUCT
+STRUCT(is_paired BOOLEAN, is_proper_pair BOOLEAN, is_unmapped BOOLEAN, is_next_segment_unmapped BOOLEAN, is_reverse_complemented BOOLEAN, is_next_segment_reverse_complemented BOOLEAN, is_first_segment BOOLEAN, is_last_segment BOOLEAN, is_secondary BOOLEAN, is_qc_fail BOOLEAN, is_duplicate BOOLEAN, is_supplementary BOOLEAN)
 ```
 
 ### Examples
@@ -4843,7 +5061,7 @@ cigar_aligned_blocks(cigar, pos[, strict])
 Returns:
 
 ```
-STRUCT
+STRUCT(ref_start BIGINT[], query_start BIGINT[], width BIGINT[])
 ```
 
 ### Coordinates

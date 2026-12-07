@@ -18,6 +18,8 @@
 #include "duckhts_registration.h"
 #include "duckhts_simd.h"
 #include "wasm_http_hfile.h"
+#include "duckdb_fs_hfile.h"
+#include "hts_file_access.h"
 
 /* Restricts a relation carrying `region` to autosomal sites. Relatedness and
    contamination are diploid autosomal statistics; the panel also carries the
@@ -215,20 +217,22 @@ DUCKDB_EXTENSION_ENTRYPOINT(duckdb_connection connection,
         .info = info,
         .access = access
     };
-    const char *version = duckdb_library_version();
-    unsigned major = 0;
-    unsigned minor = 0;
-    if (sscanf(version, "v%u.%u", &major, &minor) != 2 ||
-        major < 1 || (major == 1 && minor < 5)) {
-        char message[160];
-        snprintf(message, sizeof(message),
-                 "DuckHTS requires DuckDB 1.5.0 or newer; loaded runtime is %s", version);
-        return duckhts_registration_error(&registration, message);
-    }
 
-    /* Native functions must exist before SQL macros are bound. */
+    /* DuckDB admits this extension only when it provides the C API version in
+     * the metadata footer, so every runtime that reaches this point is
+     * DuckDB 1.5.6 or newer. Native functions must exist before SQL macros
+     * are bound. */
     register_wasm_http_hfile_backend();
     duckhts_simd_init();
+    if (!register_duckdb_fs_hfile_backend()) {
+        return duckhts_registration_error(&registration,
+            "DuckHTS could not register its htslib backend for the DuckDB file system");
+    }
+    if (!duckhts_register_file_access_options(connection)) {
+        return duckhts_registration_error(&registration,
+            "DuckHTS could not register the " DUCKHTS_FILE_SYSTEM_OPTION " and "
+            DUCKHTS_REMOTE_BLOCK_SIZE_OPTION " settings");
+    }
 
     register_duckhts_htslib_functions(connection);
     register_duckhts_simd_functions(connection);
@@ -968,24 +972,20 @@ DUCKDB_EXTENSION_ENTRYPOINT(duckdb_connection connection,
     {
         static const char *const gff_convert_sql[] = {
             "CREATE OR REPLACE MACRO duckhts_gff_convert_parquet_sql(path, output, columns := []::VARCHAR[], region := NULL, index_path := NULL, ",
-            "header := NULL, header_names := []::VARCHAR[], auto_detect := NULL, column_types := []::VARCHAR[], attributes_map := false, ",
+            "attributes_map := false, ",
             "attributes_list := false, attributes_pairs := false, strict := false, where_sql := NULL, compression := 'zstd', row_group_size := 100000, ",
             "partition_by := []::VARCHAR[], include_metadata := true, header_text := NULL, metadata := map([]::VARCHAR[], []::VARCHAR[]), metadata_json_file := NULL, overwrite := false, write_format_version := '1') AS (",
             "duckhts__parquet_copy_sql('read_gff', path, output, reader_args := ltrim(",
             "(CASE WHEN region IS NULL THEN '' ELSE ', region := ' || duckhts__quote_string(region) END) || ",
             "(CASE WHEN index_path IS NULL THEN '' ELSE ', index_path := ' || duckhts__quote_string(index_path) END) || ",
-            "(CASE WHEN header IS NULL THEN '' ELSE ', header := ' || CASE WHEN header THEN 'true' ELSE 'false' END END) || ",
-            "(CASE WHEN len(header_names) = 0 THEN '' ELSE ', header_names := [' || (SELECT string_agg(duckhts__quote_string(x), ', ') FROM unnest(header_names) AS t(x)) || ']' END) || ",
-            "(CASE WHEN auto_detect IS NULL THEN '' ELSE ', auto_detect := ' || CASE WHEN auto_detect THEN 'true' ELSE 'false' END END) || ",
-            "(CASE WHEN len(column_types) = 0 THEN '' ELSE ', column_types := [' || (SELECT string_agg(duckhts__quote_string(x), ', ') FROM unnest(column_types) AS t(x)) || ']' END) || ",
             "', attributes_map := ' || CASE WHEN attributes_map THEN 'true' ELSE 'false' END || ",
             "', attributes_list := ' || CASE WHEN attributes_list THEN 'true' ELSE 'false' END || ",
             "', attributes_pairs := ' || CASE WHEN attributes_pairs THEN 'true' ELSE 'false' END || ",
             "', strict := ' || CASE WHEN strict THEN 'true' ELSE 'false' END, ', '), ",
             "source_format := 'gff', header_key := 'gff_header', header_value := coalesce(header_text, duckhts__raw_header_text(path, 'tabix')), ",
             "header_corrected := CASE WHEN header_text IS NULL THEN 'false' ELSE 'true' END, columns := columns, partition_by := partition_by, filter_sql := where_sql, ",
-            "layout_metadata := map(['duckhts_region', 'duckhts_header', 'duckhts_header_names', 'duckhts_auto_detect', 'duckhts_column_types', 'duckhts_attributes_map', 'duckhts_attributes_list', 'duckhts_attributes_pairs', 'duckhts_strict'], ",
-            "[coalesce(region, ''), CASE WHEN header IS NULL THEN '' WHEN header THEN 'true' ELSE 'false' END, array_to_string(header_names, ','), CASE WHEN auto_detect IS NULL THEN '' WHEN auto_detect THEN 'true' ELSE 'false' END, array_to_string(column_types, ','), CASE WHEN attributes_map THEN 'true' ELSE 'false' END, CASE WHEN attributes_list THEN 'true' ELSE 'false' END, CASE WHEN attributes_pairs THEN 'true' ELSE 'false' END, CASE WHEN strict THEN 'true' ELSE 'false' END]), ",
+            "layout_metadata := map(['duckhts_region', 'duckhts_attributes_map', 'duckhts_attributes_list', 'duckhts_attributes_pairs', 'duckhts_strict'], ",
+            "[coalesce(region, ''), CASE WHEN attributes_map THEN 'true' ELSE 'false' END, CASE WHEN attributes_list THEN 'true' ELSE 'false' END, CASE WHEN attributes_pairs THEN 'true' ELSE 'false' END, CASE WHEN strict THEN 'true' ELSE 'false' END]), ",
             "metadata := metadata, metadata_json_file := metadata_json_file, compression := compression, row_group_size := row_group_size, include_metadata := include_metadata, overwrite := overwrite, write_format_version := write_format_version))"
         };
         if (!duckhts_register_sql_parts(&registration, gff_convert_sql,

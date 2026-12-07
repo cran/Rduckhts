@@ -43,7 +43,8 @@ DUCKDB_EXTENSION_EXTERN
 #include <htslib/kstring.h>
 
 #include "include/duckdb_map.h"
-#include "include/hts_io_tuning.h"
+#include "include/hts_file_access.h"
+#include "include/duckhts_errors.h"
 #include "include/region_list.h"
 #include "include/named_attribute_columns.h"
 
@@ -51,11 +52,11 @@ DUCKDB_EXTENSION_EXTERN
  * Constants
  * ================================================================ */
 
-#define TABIX_BATCH_SIZE 2048
 #define TABIX_MAX_GENERIC_COLS 256
 #define TABIX_NUM_PARSE_BUF 128
 
-static tbx_t *tabix_reader_load_index(const char *path, const char *index_path) {
+static tbx_t *tabix_reader_load_index(const duckhts_file_access_t *access, const char *path,
+                                      const char *index_path) {
     int flags = duckhts_index_save_remote_flag(path, index_path);
 #ifdef __EMSCRIPTEN__
     /* Object URLs have no sibling index files. An explicit index_path still
@@ -64,7 +65,7 @@ static tbx_t *tabix_reader_load_index(const char *path, const char *index_path) 
         flags |= HTS_IDX_SILENT_FAIL;
     }
 #endif
-    return tbx_index_load3(path, index_path, flags);
+    return duckhts_file_access_tbx_index_load(access, path, index_path, flags);
 }
 
 static inline void set_null(duckdb_vector vec, idx_t row) {
@@ -125,6 +126,7 @@ typedef enum {
 
 typedef struct {
     char *file_path;
+    duckhts_file_access_t *access;
     char *index_path;
     char *region;          /* NULL = full scan */
     char **regions;        /* parsed comma-separated regions */
@@ -157,6 +159,7 @@ static void tabix_bind_data_destroy(void *data) {
     tabix_bind_data_t *bd = (tabix_bind_data_t *)data;
     if (bd) {
         free(bd->file_path);
+        duckhts_file_access_destroy(bd->access);
         free(bd->index_path);
         free(bd->region);
         free(bd->regions); /* one region-list allocation, including strings */
@@ -1084,6 +1087,12 @@ static void tabix_bind(duckdb_bind_info info, tabix_mode_t mode) {
         return;
     }
     bd->mode = mode;
+    if (!duckhts_file_access_bind(info, mode == TABIX_MODE_GTF ? "read_gtf" :
+                                        mode == TABIX_MODE_GFF ? "read_gff" : "read_tabix",
+                                  &bd->access)) {
+        tabix_bind_data_destroy(bd);
+        return;
+    }
     bd->meta_char = '#';
     bd->line_skip = 0;
     bd->col_types_provided = 0;
@@ -1310,9 +1319,10 @@ static void tabix_bind(duckdb_bind_info info, tabix_mode_t mode) {
         if (val) duckdb_destroy_value(&val);
 
         /* Generic tabix: if indexed, use header/meta settings; otherwise peek */
-        htsFile *fp = hts_open(bd->file_path, "r");
+        htsFile *fp = duckhts_file_access_open(bd->access, bd->file_path, DUCKHTS_HTS_IO_PROFILE_METADATA);
         if (!fp) {
-            duckdb_bind_set_error(info, "Cannot open file");
+            duckhts_bind_errorf(info, "read_tabix: Cannot open file: %s%s", bd->file_path,
+                                duckhts_file_access_reason(bd->access, bd->file_path));
             tabix_bind_data_destroy(bd);
             return;
         }
@@ -1323,7 +1333,7 @@ static void tabix_bind(duckdb_bind_info info, tabix_mode_t mode) {
         int header_from_skip = 0;
         char *header_candidate = NULL;
 
-        tbx_t *tbx = tabix_reader_load_index(bd->file_path, bd->index_path);
+        tbx_t *tbx = tabix_reader_load_index(bd->access, bd->file_path, bd->index_path);
         if (tbx) {
             tbx_conf_t conf = tbx->conf;
             meta_char = conf.meta_char ? conf.meta_char : '#';
@@ -1333,7 +1343,8 @@ static void tabix_bind(duckdb_bind_info info, tabix_mode_t mode) {
         bd->line_skip = skip_lines;
 
         /* Skip comment/header lines (meta char or line_skip prefix) */
-        while (hts_getline(fp, '\n', &line) >= 0) {
+        int read_status;
+        while ((read_status = hts_getline(fp, '\n', &line)) >= 0) {
             if (line.l == 0) continue;
             if (skip_lines > 0) {
                 if (bd->header && !bd->header_names && line.l > 0) {
@@ -1357,6 +1368,14 @@ static void tabix_bind(duckdb_bind_info info, tabix_mode_t mode) {
         free(line.s);
         hts_close(fp);
         if (tbx) tbx_destroy(tbx);
+        if (read_status < -1) {
+            duckhts_bind_errorf(info,
+                                "read_tabix: failed to read '%s' during schema discovery (htslib status %d)",
+                                bd->file_path, read_status);
+            free(header_candidate);
+            tabix_bind_data_destroy(bd);
+            return;
+        }
 
         if (bd->header_names && bd->header_names_count > 0) {
             n_cols = bd->header_names_count;
@@ -1396,13 +1415,15 @@ static void tabix_bind(duckdb_bind_info info, tabix_mode_t mode) {
             for (int i = 0; i < bd->n_cols; i++) type_state[i] = DUCKDB_TYPE_INTEGER;
 
             /* Reopen to scan for type inference */
-            htsFile *fp2 = hts_open(bd->file_path, "r");
+            htsFile *fp2 = duckhts_file_access_open(bd->access, bd->file_path,
+                                                    DUCKHTS_HTS_IO_PROFILE_METADATA);
             if (fp2) {
                 kstring_t l2 = {0, 0, NULL};
                 int skip2 = bd->line_skip;
                 int skip_header = bd->skip_header_line;
                 int seen = 0;
-                while (seen < 100 && hts_getline(fp2, '\n', &l2) >= 0) {
+                read_status = 0;
+                while (seen < 100 && (read_status = hts_getline(fp2, '\n', &l2)) >= 0) {
                     if (l2.l == 0) continue;
                     if (skip2 > 0) { skip2--; continue; }
                     if (bd->meta_char && l2.s[0] == bd->meta_char) continue;
@@ -1426,6 +1447,15 @@ static void tabix_bind(duckdb_bind_info info, tabix_mode_t mode) {
                 }
                 free(l2.s);
                 hts_close(fp2);
+                if (read_status < -1) {
+                    duckhts_bind_errorf(info,
+                                        "read_tabix: failed to read '%s' during type inference (htslib status %d)",
+                                        bd->file_path, read_status);
+                    free(type_state);
+                    free(fields);
+                    tabix_bind_data_destroy(bd);
+                    return;
+                }
             }
 
             for (int i = 0; i < bd->n_cols; i++) {
@@ -1460,7 +1490,7 @@ static void tabix_bind(duckdb_bind_info info, tabix_mode_t mode) {
     }
 
     if (bd->n_regions == 0 && !bd->scan_sequential) {
-        tbx_t *tbx_stats = tabix_reader_load_index(bd->file_path, bd->index_path);
+        tbx_t *tbx_stats = tabix_reader_load_index(bd->access, bd->file_path, bd->index_path);
         if (tbx_stats) {
             bd->index_row_count_valid =
                 tabix_try_get_index_row_count(tbx_stats, &bd->index_row_count);
@@ -1544,34 +1574,27 @@ static void tabix_init(duckdb_init_info info) {
         return;
     }
 
-    id->fp = hts_open(bd->file_path, "r");
+    const char *name = bd->mode == TABIX_MODE_GTF ? "read_gtf" :
+                       bd->mode == TABIX_MODE_GFF ? "read_gff" : "read_tabix";
+    id->fp = duckhts_file_access_open(bd->access, bd->file_path,
+                                      bd->n_regions > 0 ? DUCKHTS_HTS_IO_PROFILE_INDEXED_REGION
+                                                        : DUCKHTS_HTS_IO_PROFILE_STREAMING);
     if (!id->fp) {
-        char msg[512];
-        snprintf(msg, sizeof(msg), "Cannot open file: %s", bd->file_path);
-        duckdb_init_set_error(info, msg);
+        duckhts_init_errorf(info, "%s: Cannot open file: %s%s", name, bd->file_path,
+                            duckhts_file_access_reason(bd->access, bd->file_path));
         tabix_init_data_destroy(id);
         return;
     }
-    duckhts_apply_remote_hts_tuning(
-        id->fp,
-        bd->file_path,
-        bd->n_regions > 0
-            ? DUCKHTS_HTS_IO_PROFILE_INDEXED_REGION
-            : DUCKHTS_HTS_IO_PROFILE_STREAMING
-    );
 
     /* Try to load tabix index when it is needed for region scans or auto metadata use. */
     if (bd->n_regions > 0 || !bd->scan_sequential) {
-        id->tbx = tabix_reader_load_index(bd->file_path, bd->index_path);
+        id->tbx = tabix_reader_load_index(bd->access, bd->file_path, bd->index_path);
     }
 
     if (bd->n_regions > 0) {
         if (!id->tbx) {
-            char msg[512];
-            snprintf(msg, sizeof(msg),
-                     "Region query requested but no tabix index found for: %s",
-                     bd->file_path);
-            duckdb_init_set_error(info, msg);
+            duckhts_init_errorf(info, "%s: Region query requested but no tabix index found for: %s",
+                                name, bd->file_path);
             tabix_init_data_destroy(id);
             return;
         }
@@ -1645,7 +1668,8 @@ static void tabix_scan(duckdb_function_info info, duckdb_data_chunk output) {
         }
     }
 
-    while (row_count < TABIX_BATCH_SIZE) {
+    const idx_t vector_size = duckdb_vector_size();
+    while (row_count < vector_size) {
         int ret;
         if (id->itr) {
             ret = tbx_itr_next(id->fp, id->tbx, id->itr, &id->line);
@@ -1655,6 +1679,16 @@ static void tabix_scan(duckdb_function_info info, duckdb_data_chunk output) {
 
         if (ret < 0) {
             id->finished = true;
+            if (ret < -1) {
+                const char *name = bd->mode == TABIX_MODE_GTF ? "read_gtf" :
+                                   bd->mode == TABIX_MODE_GFF ? "read_gff" : "read_tabix";
+                duckhts_scan_errorf(info, "%s: failed to read '%s' after %s %llu (htslib status %d)",
+                                    name, bd->file_path, id->itr ? "region record" : "line",
+                                    (unsigned long long)id->line_number, ret);
+                free(vectors);
+                duckdb_data_chunk_set_size(output, 0);
+                return;
+            }
             break;
         }
         id->line_number++;
@@ -1816,12 +1850,7 @@ static void tabix_scan(duckdb_function_info info, duckdb_data_chunk output) {
                     switch (logical_col) {
                         case GXF_COL_START:
                         case GXF_COL_END: {
-                            if (bd->strict && bd->mode == TABIX_MODE_GFF) {
-                                set_null(vectors[c], row_count);
-                            } else {
-                                int64_t *data = (int64_t *)duckdb_vector_get_data(vectors[c]);
-                                data[row_count] = 0;
-                            }
+                            set_null(vectors[c], row_count);
                             break;
                         }
                         case GXF_COL_SCORE: {
@@ -1880,7 +1909,8 @@ static void tabix_scan(duckdb_function_info info, duckdb_data_chunk output) {
                 int t = bd->col_types ? bd->col_types[logical_col] : DUCKDB_TYPE_VARCHAR;
                 if (t == DUCKDB_TYPE_INTEGER || t == DUCKDB_TYPE_BIGINT) {
                     int64_t v = 0;
-                    if (parse_int64_span(fld, flen, &v)) {
+                    if (parse_int64_span(fld, flen, &v) &&
+                        (t != DUCKDB_TYPE_INTEGER || (v >= INT32_MIN && v <= INT32_MAX))) {
                         if (t == DUCKDB_TYPE_INTEGER) {
                             int32_t *data = (int32_t *)duckdb_vector_get_data(vectors[c]);
                             data[row_count] = (int32_t)v;
@@ -1950,25 +1980,19 @@ static duckdb_table_function create_tabix_tf(const char *name,
         duckdb_destroy_logical_type(&strict_bool);
     }
 
-    duckdb_logical_type header_bool = duckdb_create_logical_type(DUCKDB_TYPE_BOOLEAN);
-    duckdb_table_function_add_named_parameter(tf, "header", header_bool);
-    duckdb_destroy_logical_type(&header_bool);
+    if (bind_fn == read_tabix_bind) {
+        duckdb_logical_type bool_type = duckdb_create_logical_type(DUCKDB_TYPE_BOOLEAN);
+        duckdb_table_function_add_named_parameter(tf, "header", bool_type);
+        duckdb_table_function_add_named_parameter(tf, "auto_detect", bool_type);
+        duckdb_destroy_logical_type(&bool_type);
 
-    duckdb_logical_type list_child = duckdb_create_logical_type(DUCKDB_TYPE_VARCHAR);
-    duckdb_logical_type list_type = duckdb_create_list_type(list_child);
-    duckdb_table_function_add_named_parameter(tf, "header_names", list_type);
-    duckdb_destroy_logical_type(&list_child);
-    duckdb_destroy_logical_type(&list_type);
-
-    duckdb_logical_type auto_bool = duckdb_create_logical_type(DUCKDB_TYPE_BOOLEAN);
-    duckdb_table_function_add_named_parameter(tf, "auto_detect", auto_bool);
-    duckdb_destroy_logical_type(&auto_bool);
-
-    duckdb_logical_type types_child = duckdb_create_logical_type(DUCKDB_TYPE_VARCHAR);
-    duckdb_logical_type types_list = duckdb_create_list_type(types_child);
-    duckdb_table_function_add_named_parameter(tf, "column_types", types_list);
-    duckdb_destroy_logical_type(&types_child);
-    duckdb_destroy_logical_type(&types_list);
+        duckdb_logical_type child = duckdb_create_logical_type(DUCKDB_TYPE_VARCHAR);
+        duckdb_logical_type list_type = duckdb_create_list_type(child);
+        duckdb_table_function_add_named_parameter(tf, "header_names", list_type);
+        duckdb_table_function_add_named_parameter(tf, "column_types", list_type);
+        duckdb_destroy_logical_type(&child);
+        duckdb_destroy_logical_type(&list_type);
+    }
 
     duckdb_table_function_set_bind(tf, bind_fn);
     duckdb_table_function_set_init(tf, tabix_init);

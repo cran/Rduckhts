@@ -53,6 +53,9 @@
 #'   cardinality; vector-end padding does not. A malformed FORMAT tag is withheld
 #'   for every selected sample on that record. Physical read errors and OOM always fail.
 #' @param overwrite Logical. If TRUE, overwrites existing table
+#' @param duplicate_names `"error"` (default) or `"suffix"`. VCF keys and sample
+#'   IDs may differ only in case, while DuckDB column names ignore case; `"suffix"`
+#'   keeps the first name in header order and renames later ones `name__2`, `name__3`.
 #' @param samples Optional HTSlib sample selector: `NULL` or `"-"` keeps all,
 #'   `""` keeps none, comma-separated names include samples, and a leading
 #'   `"^"` excludes them. Unknown names error; selected samples retain header order.
@@ -102,8 +105,10 @@ rduckhts_bcf <- function(
   overwrite = FALSE,
   samples = NULL,
   regions_var = NULL,
-  include_file_offset = FALSE
+  include_file_offset = FALSE,
+  duplicate_names = "error"
 ) {
+  duplicate_names <- match.arg(duplicate_names, c("error", "suffix"))
   if (!is.logical(include_file_offset) || length(include_file_offset) != 1L ||
       is.na(include_file_offset)) {
     stop("include_file_offset must be TRUE or FALSE", call. = FALSE)
@@ -111,6 +116,7 @@ rduckhts_bcf <- function(
   .duckhts_check_table_target(con, table_name, overwrite)
   params <- list()
   if (include_file_offset) params$include_file_offset <- "true"
+  if (duplicate_names != "error") params$duplicate_names <- sql_quote_string(con, duplicate_names)
   if (!is.null(samples)) params$samples <- sql_quote_string(con, samples)
   if (!is.null(region)) {
     params$region <- sql_quote_string(con, region)
@@ -193,7 +199,12 @@ rduckhts_bcf <- function(
 #' @param index_path Optional explicit path to index file (.bai/.csi/.crai)
 #' @param reference Optional reference file path for CRAM files
 #' @param standard_tags Logical. If TRUE, include typed standard SAMtags columns. Default FALSE.
-#' @param auxiliary_tags Logical. If TRUE, include AUXILIARY_TAGS map of non-standard tags. Default FALSE.
+#' @param auxiliary_tags Logical, or a character vector of two-character tag
+#'   names. \code{TRUE} adds an \code{AUXILIARY_TAGS} map of the non-standard
+#'   tags; tag names such as \code{c("UR", "UB")} add one \code{VARCHAR} column
+#'   per tag instead, formatted like the map values and \code{NULL} when a
+#'   record lacks the tag. A named tag must not be a \code{standard_tags}
+#'   column. Default \code{FALSE}.
 #' @param sequence_encoding Character. Sequence encoding for the SEQ column:
 #'   \code{"string"} (default) returns decoded bases as \code{VARCHAR};
 #'   \code{"nt16"} returns raw htslib nt16 4-bit codes as \code{UTINYINT[]}.
@@ -212,6 +223,17 @@ rduckhts_bcf <- function(
 #'   threads per file handle. Default \code{2}. Use \code{0} to disable worker
 #'   threads.
 #' @param overwrite Logical. If TRUE, overwrites existing table
+#'
+#' @details
+#' After \code{DBI::dbExecute(con, "SET duckhts_file_system = 'duckdb'")},
+#' every DuckHTS reader, \code{read_bam} included, reads its inputs, their
+#' indexes and an explicit reference through the DuckDB file system of the
+#' connection, so DuckDB secrets and file-access settings apply. The default,
+#' \code{'htslib'}, keeps htslib's own file access. "File access" under
+#' \code{read_bam} in the bundled reference,
+#' \code{system.file("function_catalog", "reference.md", package = "Rduckhts")},
+#' gives the index lookup rule of that route and the functions that keep
+#' htslib's file access.
 #'
 #' @return Invisible TRUE on success
 #'
@@ -257,7 +279,7 @@ rduckhts_bam <- function(
     params$standard_tags <- if (isTRUE(standard_tags)) "true" else "false"
   }
   if (!is.null(auxiliary_tags)) {
-    params$auxiliary_tags <- if (isTRUE(auxiliary_tags)) "true" else "false"
+    params$auxiliary_tags <- .auxiliary_tags_sql(con, auxiliary_tags)
   }
   if (!is.null(sequence_encoding)) {
     params$sequence_encoding <- sql_quote_string(con, sequence_encoding)
@@ -1080,7 +1102,6 @@ rduckhts_bam_mate_overlap_counts <- function(
 #' @param bed_path Path to the input BED file
 #' @param reference Optional reference FASTA path for CRAM input when required
 #' @param index_path Optional explicit BAM/CRAM index path
-#' @param bed_index_path Optional explicit BED index path (reserved for future use)
 #' @param mapq Minimum mapping quality threshold for post-filter summaries
 #' @param min_baseq Minimum base quality threshold for post-filter base-level summaries
 #' @param min_read_len Minimum read length threshold for post-filter summaries
@@ -1091,9 +1112,7 @@ rduckhts_bam_mate_overlap_counts <- function(
 #' @param max_depth Maximum per-position depth cap. Set `0` to remove the cap.
 #' @param decompression_threads Integer. Number of htslib decompression worker
 #'   threads to use for BAM/CRAM input. `0` disables htslib worker threads.
-#' @param fragment_mode Logical. Reserved for future fragment-level semantics.
 #' @param strand_outputs Logical. Emit forward/reverse post-filter summary columns.
-#' @param processing_threads Reserved for future parallel interval processing.
 #'
 #' @return A data frame with one row per BED interval and pre/post regional summaries
 #'
@@ -1104,7 +1123,6 @@ rduckhts_bam_bed_coverage <- function(
   bed_path,
   reference = NULL,
   index_path = NULL,
-  bed_index_path = NULL,
   mapq = 0,
   min_baseq = 0,
   min_read_len = 0,
@@ -1113,9 +1131,7 @@ rduckhts_bam_bed_coverage <- function(
   min_depth = 1,
   max_depth = 1000000,
   decompression_threads = 0,
-  fragment_mode = FALSE,
-  strand_outputs = TRUE,
-  processing_threads = 0
+  strand_outputs = TRUE
 ) {
   params <- list(
     mapq = mapq,
@@ -1129,18 +1145,13 @@ rduckhts_bam_bed_coverage <- function(
       decompression_threads,
       "decompression_threads"
     ),
-    fragment_mode = if (isTRUE(fragment_mode)) "true" else "false",
-    strand_outputs = if (isTRUE(strand_outputs)) "true" else "false",
-    processing_threads = processing_threads
+    strand_outputs = if (isTRUE(strand_outputs)) "true" else "false"
   )
   if (!is.null(reference)) {
     params$reference <- sql_quote_string(con, reference)
   }
   if (!is.null(index_path)) {
     params$index_path <- sql_quote_string(con, index_path)
-  }
-  if (!is.null(bed_index_path)) {
-    params$bed_index_path <- sql_quote_string(con, bed_index_path)
   }
   param_str <- build_param_str(params)
   query <- sprintf(
@@ -1165,7 +1176,8 @@ rduckhts_bam_bed_coverage <- function(
 #' @param read_groups Optional comma-separated read-group IDs, matching mosdepth's `-R`
 #' @param no_per_base Skip writing `\{prefix\}.per-base.bed.gz`
 #' @param threads Number of BAM decompression threads
-#' @param processing_threads Number of parallel contig processing threads (0 = sequential)
+#' @param processing_threads Number of parallel contig workers; 0 or 1 processes
+#'   contigs sequentially.
 #' @param flag Excluded SAM flag mask, matching mosdepth's `-F`
 #' @param include_flag Required SAM flag mask, matching mosdepth's `-i`
 #' @param fast_mode Logical. If `TRUE`, use mosdepth fast mode. Defaults to
@@ -1551,10 +1563,6 @@ rduckhts_detect_quality_encoding <- function(con, path, max_records = 10000) {
 #' @param path Path to the GFF3 file
 #' @param region Optional genomic region (e.g., "chr1:1000-2000")
 #' @param index_path Optional explicit path to index file (.tbi/.csi)
-#' @param header Logical. If TRUE, use first non-meta line as column names
-#' @param header_names Character vector to override column names
-#' @param auto_detect Logical. If TRUE, infer basic numeric column types
-#' @param column_types Character vector of column types (e.g. "BIGINT", "VARCHAR")
 #' @param scan_mode Optional scan mode. Use \code{"auto"} (default extension
 #'   behavior) or \code{"sequential"} to force full-file streaming/counting
 #'   instead of index-backed count paths. Sequential mode is incompatible with
@@ -1577,10 +1585,6 @@ rduckhts_gff <- function(
   path,
   region = NULL,
   index_path = NULL,
-  header = NULL,
-  header_names = NULL,
-  auto_detect = NULL,
-  column_types = NULL,
   scan_mode = NULL,
   attributes_map = FALSE,
   attributes_list = FALSE,
@@ -1596,40 +1600,6 @@ rduckhts_gff <- function(
   }
   if (!is.null(index_path)) {
     params$index_path <- sql_quote_string(con, index_path)
-  }
-  if (!is.null(header)) {
-    params$header <- if (isTRUE(header)) "true" else "false"
-  }
-  if (!is.null(auto_detect)) {
-    params$auto_detect <- if (isTRUE(auto_detect)) "true" else "false"
-  }
-  if (!is.null(header_names)) {
-    if (!is.character(header_names)) {
-      stop("header_names must be a character vector")
-    }
-    quoted_names <- vapply(
-      header_names,
-      function(name) sql_quote_string(con, name),
-      character(1)
-    )
-    params$header_names <- sprintf(
-      "[%s]",
-      paste(quoted_names, collapse = ", ")
-    )
-  }
-  if (!is.null(column_types)) {
-    if (!is.character(column_types)) {
-      stop("column_types must be a character vector")
-    }
-    quoted_types <- vapply(
-      normalize_tabix_types(column_types),
-      function(type) sql_quote_string(con, type),
-      character(1)
-    )
-    params$column_types <- sprintf(
-      "[%s]",
-      paste(quoted_types, collapse = ", ")
-    )
   }
   if (!is.null(scan_mode)) {
     params$scan_mode <- sql_quote_string(
@@ -1677,10 +1647,6 @@ rduckhts_gff <- function(
 #' @param path Path to the GTF file
 #' @param region Optional genomic region (e.g., "chr1:1000-2000")
 #' @param index_path Optional explicit path to index file (.tbi/.csi)
-#' @param header Logical. If TRUE, use first non-meta line as column names
-#' @param header_names Character vector to override column names
-#' @param auto_detect Logical. If TRUE, infer basic numeric column types
-#' @param column_types Character vector of column types (e.g. "BIGINT", "VARCHAR")
 #' @param scan_mode Optional scan mode. Use \code{"auto"} (default extension
 #'   behavior) or \code{"sequential"} to force full-file streaming/counting
 #'   instead of index-backed count paths. Sequential mode is incompatible with
@@ -1702,10 +1668,6 @@ rduckhts_gtf <- function(
   path,
   region = NULL,
   index_path = NULL,
-  header = NULL,
-  header_names = NULL,
-  auto_detect = NULL,
-  column_types = NULL,
   scan_mode = NULL,
   attributes_map = FALSE,
   attributes_list = FALSE,
@@ -1720,40 +1682,6 @@ rduckhts_gtf <- function(
   }
   if (!is.null(index_path)) {
     params$index_path <- sql_quote_string(con, index_path)
-  }
-  if (!is.null(header)) {
-    params$header <- if (isTRUE(header)) "true" else "false"
-  }
-  if (!is.null(auto_detect)) {
-    params$auto_detect <- if (isTRUE(auto_detect)) "true" else "false"
-  }
-  if (!is.null(header_names)) {
-    if (!is.character(header_names)) {
-      stop("header_names must be a character vector")
-    }
-    quoted_names <- vapply(
-      header_names,
-      function(name) sql_quote_string(con, name),
-      character(1)
-    )
-    params$header_names <- sprintf(
-      "[%s]",
-      paste(quoted_names, collapse = ", ")
-    )
-  }
-  if (!is.null(column_types)) {
-    if (!is.character(column_types)) {
-      stop("column_types must be a character vector")
-    }
-    quoted_types <- vapply(
-      normalize_tabix_types(column_types),
-      function(type) sql_quote_string(con, type),
-      character(1)
-    )
-    params$column_types <- sprintf(
-      "[%s]",
-      paste(quoted_types, collapse = ", ")
-    )
   }
   if (!is.null(scan_mode)) {
     params$scan_mode <- sql_quote_string(
@@ -2813,8 +2741,27 @@ rduckhts_score <- function(
 # Multi-file reading helpers (internal)
 # --------------------------------------------------------------------------
 
+# Render auxiliary_tags for read_bam: TRUE/FALSE selects the AUXILIARY_TAGS
+# map; a character vector of two-character tag names selects one VARCHAR
+# column per tag. The extension validates the names themselves.
+.auxiliary_tags_sql <- function(con, value) {
+  if (is.logical(value) && length(value) == 1L && !is.na(value)) {
+    return(if (value) "true" else "false")
+  }
+  if (is.character(value) && length(value) >= 1L && length(value) <= 64L &&
+      !anyNA(value)) {
+    items <- vapply(value, function(item) sql_quote_string(con, item), character(1))
+    return(paste0("[", paste(items, collapse = ", "), "]"))
+  }
+  stop("auxiliary_tags must be TRUE, FALSE or a character vector of 1 to 64 tag names",
+       call. = FALSE)
+}
+
 .format_hts_param <- function(con, name, value) {
   param_name <- sql_quote_identifier(con, name)
+  if (identical(name, "auxiliary_tags")) {
+    return(sprintf("%s := %s", param_name, .auxiliary_tags_sql(con, value)))
+  }
   if (identical(name, "decompression_threads")) {
     value <- .validate_nonnegative_integer_param(value, name)
     return(sprintf("%s := %d", param_name, value))
@@ -2990,7 +2937,8 @@ rduckhts_score <- function(
 #' @param index_path Optional index file path.
 #' @param reference Optional reference FASTA path (for CRAM).
 #' @param standard_tags Logical; include standard SAM tag columns.
-#' @param auxiliary_tags Logical; include auxiliary tag map column.
+#' @param auxiliary_tags Logical, or a character vector of tag names; see
+#'   [rduckhts_bam()].
 #' @param sequence_encoding Optional sequence encoding (e.g. \code{"nt16"}).
 #' @param quality_representation Optional quality representation.
 #' @param cigar_representation Optional CIGAR representation; use

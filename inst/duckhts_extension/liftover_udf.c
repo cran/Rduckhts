@@ -16,6 +16,7 @@ DUCKDB_EXTENSION_EXTERN
 #include <htslib/kstring.h>
 #include <htslib/regidx.h>
 
+#include "hts_file_access.h"
 #include "liftover_nw_limit.h"
 
 #define LIFTOVER_WARNING_BUF 256
@@ -66,6 +67,17 @@ typedef struct liftover_cache_entry {
     struct liftover_cache_entry *next;
 } liftover_cache_entry_t;
 
+/*
+ * The state of one worker for one query. access is the file access of the
+ * connection that runs the query. A context read through the DuckDB file
+ * system holds files of that connection, so it lives in contexts and closes
+ * with the query; a context read by htslib stays in the thread cache.
+ */
+typedef struct {
+    duckhts_file_access_t *access;
+    liftover_cache_entry_t *contexts;
+} liftover_state_t;
+
 static void liftover_bind_destroy(void *ptr);
 
 /*
@@ -97,6 +109,27 @@ static liftover_cache_entry_t *get_liftover_cache_head(void) {
 static void set_liftover_cache_head(liftover_cache_entry_t *head) {
     pthread_once(&g_liftover_cache_key_once, init_liftover_cache_key);
     pthread_setspecific(g_liftover_cache_key, head);
+}
+
+static void destroy_liftover_state(void *ptr) {
+    liftover_state_t *state = (liftover_state_t *)ptr;
+    if (!state) return;
+    destroy_liftover_cache(state->contexts);
+    duckhts_file_access_destroy(state->access);
+    free(state);
+}
+
+static void liftover_init(duckdb_init_info info) {
+    liftover_state_t *state = (liftover_state_t *)calloc(1, sizeof(*state));
+    if (!state) {
+        duckdb_scalar_function_init_set_error(info, "bcftools_liftover: out of memory");
+        return;
+    }
+    if (!duckhts_file_access_scalar_init(info, "bcftools_liftover", &state->access)) {
+        free(state);
+        return;
+    }
+    duckdb_scalar_function_init_set_state(info, state, destroy_liftover_state);
 }
 
 static void trim_liftover_cache_head(liftover_cache_entry_t *head) {
@@ -859,6 +892,7 @@ static int read_chains(htsFile *fp, int max_snp_gap, lo_chain_t **chains, lo_blo
 KHASH_MAP_INIT_INT(lo_chaindedup, char)
 static regidx_t *regidx_init_chains(const lo_chain_t *chains, int n_chains, const lo_block_t *blocks) {
     khash_t(lo_chaindedup) *h = kh_init(lo_chaindedup);
+    /* duckhts-file-access: allow no file: an empty index filled from chains already read */
     regidx_t *idx = regidx_init(NULL, NULL, NULL, sizeof(uint64_t), NULL);
     if (!idx) { kh_destroy(lo_chaindedup, h); return NULL; }
     for (int i = 0; i < n_chains; i++) {
@@ -1095,8 +1129,10 @@ static int scalar_initialize_alleles(scalar_realign_t *ra, char **alleles, int n
     return 1;
 }
 
-/* Exact port of upstream pad_left() for scalar_realign_t */
+/* Pad with available reference bases before the variant. */
 static void scalar_pad_left(scalar_realign_t *ra, int npad) {
+    if (npad > ra->pos) npad = (int)ra->pos;
+    if (npad <= 0) return;
     if (ra->beg == 0 || ra->pos - npad < ra->beg) {
         ra->beg = ra->pos - npad;
         free(ra->ref);
@@ -1165,27 +1201,24 @@ static void scalar_pad_from_right(scalar_realign_t *ra, const char *s_ptr, int d
     }
 }
 
-/* Exact port of upstream pad_from_left() for scalar_realign_t */
+/* Extend the upstream repeat scan only over bases present before this variant. */
 static void scalar_pad_from_left(scalar_realign_t *ra, const char *s_ptr, int d) {
     int npad = 0;
-    const char *l_ptr = &ra->ref[ra->pos - ra->beg - 1];
-    while (1) {
+    while (npad < ra->pos) {
         if (ra->pos - npad <= ra->beg) {
             ra->beg -= ra->aln_win;
             free(ra->ref);
             ra->ref = NULL;
             scalar_safe_fetch_sequence(ra);
-            if (!ra->ref) break;
-            l_ptr = &ra->ref[ra->pos - ra->beg - npad - 1];
-            if (npad >= d) s_ptr = &ra->ref[ra->pos - ra->beg - npad + d - 1];
+            if (!ra->ref) return;
         }
-        if (npad == d) s_ptr = &ra->ref[ra->pos - ra->beg - 1];
+        char left = ra->ref[ra->pos - ra->beg - npad - 1];
+        char repeat = npad < d ? s_ptr[-npad] : ra->ref[ra->pos - ra->beg - npad + d - 1];
         npad++;
-        if (*l_ptr != *s_ptr) break;
-        l_ptr--;
-        s_ptr--;
+        if (left != repeat) break;
     }
-    if (!ra->ref) return;
+    if (npad == 0) return;
+    const char *l_ptr = &ra->ref[ra->pos - ra->beg - npad];
     for (int i = 0; i < ra->n_allele; i++) {
         if (ra->als[i].s[0] == '*') continue;
         ks_resize(&ra->als[i], ra->als[i].l + (size_t)npad);
@@ -1223,16 +1256,19 @@ static int scalar_is_extension_needed(char **alleles, int n_allele) {
     return 0;
 }
 
-/* Exact port of upstream extend_alleles() for scalar_realign_t.
+/* Adapt upstream allele extension, rejecting unavailable left anchors.
  * Inspired by Petr Danecek's code from realign() in bcftools/vcfnorm.c. */
-static void scalar_extend_alleles(scalar_realign_t *ra, char **alleles, int n_allele) {
-    if (!scalar_initialize_alleles(ra, alleles, n_allele) || !ra->ref) return;
+static int scalar_extend_alleles(scalar_realign_t *ra, char **alleles, int n_allele) {
+    if (!scalar_initialize_alleles(ra, alleles, n_allele) || !ra->ref) return 0;
 
     for (int i = 0; i < ra->n_allele; i++) {
         if (ra->als[i].s[0] == '*') continue;
         for (int j = i + 1; j < ra->n_allele; j++) {
             if (ra->als[j].s[0] == '*') continue;
-            if (ra->als[i].s[0] != ra->als[j].s[0]) scalar_pad_left(ra, 1);
+            if (ra->als[i].s[0] != ra->als[j].s[0]) {
+                if (ra->pos == 0) return 0;
+                scalar_pad_left(ra, 1);
+            }
             if (ra->als[i].s[ra->als[i].l - 1] != ra->als[j].s[ra->als[j].l - 1]) scalar_pad_right(ra, 1);
             if (ra->als[i].l == ra->als[j].l) continue;
             kstring_t *l_str = ra->als[i].l > ra->als[j].l ? &ra->als[i] : &ra->als[j];
@@ -1243,6 +1279,7 @@ static void scalar_extend_alleles(scalar_realign_t *ra, char **alleles, int n_al
                 scalar_pad_from_left(ra, l_str->s + l_str->l - s_str->l - 1, (int)(l_str->l - s_str->l));
         }
     }
+    return 1;
 }
 
 /* Scalar update_alleles: copies result from ra->als[0..1] into output strings.
@@ -1737,7 +1774,24 @@ static void scalar_shift_left(scalar_realign_t *ra) {
 
 /* ======================================================================== */
 
-static liftover_bind_t *load_liftover_context(const char *chain_path, const char *dst_fasta_ref,
+/* prefix ": " path, then reason, which is empty or " (DuckDB's reason)". */
+static char *fmt_path_reason_message(const char *prefix, const char *path, const char *reason) {
+    char *message = fmt_path_message(prefix, path);
+    char *extended;
+    if (!message || !reason[0]) return message;
+    extended = (char *)realloc(message, strlen(message) + strlen(reason) + 1);
+    if (!extended) return message;
+    strcat(extended, reason);
+    return extended;
+}
+
+/* prefix ": " path, then DuckDB's reason when access reads through DuckDB. */
+static char *fmt_open_message(const char *prefix, const duckhts_file_access_t *access, const char *path) {
+    return fmt_path_reason_message(prefix, path, duckhts_file_access_reason(access, path));
+}
+
+static liftover_bind_t *load_liftover_context(const duckhts_file_access_t *access,
+                                              const char *chain_path, const char *dst_fasta_ref,
                                               const char *src_fasta_ref, int max_snp_gap, int max_indel_inc,
                                               char **errbuf_out) {
     liftover_bind_t *bind = NULL;
@@ -1752,9 +1806,12 @@ static liftover_bind_t *load_liftover_context(const char *chain_path, const char
     bind->max_snp_gap = max_snp_gap;
     bind->max_indel_inc = max_indel_inc;
 
-    chain_fp = hts_open(bind->chain_path, "r");
+    chain_fp = duckhts_file_access_open(access, bind->chain_path, DUCKHTS_HTS_IO_PROFILE_METADATA);
     if (!chain_fp) {
-        if (errbuf_out) *errbuf_out = fmt_path_message("bcftools_liftover: failed to open chain file", bind->chain_path);
+        if (errbuf_out) {
+            *errbuf_out = fmt_open_message("bcftools_liftover: failed to open chain file", access,
+                                           bind->chain_path);
+        }
         liftover_bind_destroy(bind);
         return NULL;
     }
@@ -1772,16 +1829,24 @@ static liftover_bind_t *load_liftover_context(const char *chain_path, const char
         liftover_bind_destroy(bind);
         return NULL;
     }
-    bind->dst_fai = fai_load(bind->dst_fasta_ref);
+    bind->dst_fai = duckhts_file_access_fai_load(access, bind->dst_fasta_ref, NULL, NULL, FAI_CREATE,
+                                                 FAI_FASTA, DUCKHTS_HTS_IO_PROFILE_METADATA);
     if (!bind->dst_fai) {
-        if (errbuf_out) *errbuf_out = fmt_path_message("bcftools_liftover: failed to load destination FASTA index", bind->dst_fasta_ref);
+        if (errbuf_out) {
+            *errbuf_out = fmt_path_reason_message("bcftools_liftover: failed to load destination FASTA index",
+                bind->dst_fasta_ref, duckhts_file_access_fasta_reason(access, bind->dst_fasta_ref, NULL, NULL));
+        }
         liftover_bind_destroy(bind);
         return NULL;
     }
     if (bind->src_fasta_ref) {
-        bind->src_fai = fai_load(bind->src_fasta_ref);
+        bind->src_fai = duckhts_file_access_fai_load(access, bind->src_fasta_ref, NULL, NULL, FAI_CREATE,
+                                                     FAI_FASTA, DUCKHTS_HTS_IO_PROFILE_METADATA);
         if (!bind->src_fai) {
-            if (errbuf_out) *errbuf_out = fmt_path_message("bcftools_liftover: failed to load source FASTA index", bind->src_fasta_ref);
+            if (errbuf_out) {
+                *errbuf_out = fmt_path_reason_message("bcftools_liftover: failed to load source FASTA index",
+                    bind->src_fasta_ref, duckhts_file_access_fasta_reason(access, bind->src_fasta_ref, NULL, NULL));
+            }
             liftover_bind_destroy(bind);
             return NULL;
         }
@@ -1789,10 +1854,13 @@ static liftover_bind_t *load_liftover_context(const char *chain_path, const char
     return bind;
 }
 
-static liftover_bind_t *get_liftover_context(const char *chain_path, const char *dst_fasta_ref,
+static liftover_bind_t *get_liftover_context(liftover_state_t *state,
+                                             const char *chain_path, const char *dst_fasta_ref,
                                              const char *src_fasta_ref, int max_snp_gap, int max_indel_inc,
                                              char **errbuf_out) {
-    liftover_cache_entry_t *head = get_liftover_cache_head();
+    const duckhts_file_access_t *access = state ? state->access : NULL;
+    const int query_owned = duckhts_file_access_uses_duckdb(access);
+    liftover_cache_entry_t *head = query_owned ? state->contexts : get_liftover_cache_head();
     liftover_cache_entry_t *entry = NULL;
     liftover_cache_entry_t *prev = NULL;
     liftover_bind_t *loaded = NULL;
@@ -1809,13 +1877,14 @@ static liftover_bind_t *get_liftover_context(const char *chain_path, const char 
                 prev->next = entry->next;
                 entry->next = head;
                 head = entry;
-                set_liftover_cache_head(head);
+                if (query_owned) state->contexts = head;
+                else set_liftover_cache_head(head);
             }
             return bind;
         }
     }
 
-    loaded = load_liftover_context(chain_path, dst_fasta_ref, src_fasta_ref, max_snp_gap, max_indel_inc, errbuf_out);
+    loaded = load_liftover_context(access, chain_path, dst_fasta_ref, src_fasta_ref, max_snp_gap, max_indel_inc, errbuf_out);
     if (!loaded) return NULL;
 
     entry = (liftover_cache_entry_t *)calloc(1, sizeof(*entry));
@@ -1827,7 +1896,8 @@ static liftover_bind_t *get_liftover_context(const char *chain_path, const char 
     entry->next = head;
     head = entry;
     trim_liftover_cache_head(head);
-    set_liftover_cache_head(entry);
+    if (query_owned) state->contexts = entry;
+    else set_liftover_cache_head(entry);
     return loaded;
 }
 
@@ -1950,7 +2020,7 @@ static void bcftools_liftover_scalar(duckdb_function_info info, duckdb_data_chun
         chain_path_copy = dup_span(chain_path, chain_len);
         dst_fasta_ref_copy = dup_span(dst_fasta_ref, dst_fasta_len);
         if (src_fasta_ref && src_fasta_len > 0) src_fasta_ref_copy = dup_span(src_fasta_ref, src_fasta_len);
-        bind = get_liftover_context(chain_path_copy, dst_fasta_ref_copy, src_fasta_ref_copy, max_snp_gap, max_indel_inc,
+        bind = get_liftover_context((liftover_state_t *)duckdb_scalar_function_get_state(info), chain_path_copy, dst_fasta_ref_copy, src_fasta_ref_copy, max_snp_gap, max_indel_inc,
                                     &load_err);
         free(chain_path_copy);
         free(dst_fasta_ref_copy);
@@ -2100,16 +2170,20 @@ static void bcftools_liftover_scalar(duckdb_function_info info, duckdb_data_chun
                         ra.fai = bind->src_fai;
                         ra.pos = work_pos;
                         ra.aln_win = SCALAR_ALN_WIN;
-                        scalar_extend_alleles(&ra, work_alleles, work_n_allele);
-                        if (ra.ref) {
+                        if (!scalar_extend_alleles(&ra, work_alleles, work_n_allele)) {
+                            tag_append(reject_reason, sizeof(reject_reason), "AlleleExtensionFailed");
+                        } else if (ra.ref) {
                             /* Update working alleles and position from extension result */
                             char **new_alleles = NULL;
                             int new_n_allele = 0;
-                            work_pos = scalar_update_alleles(&ra, &new_alleles, &new_n_allele);
-                            if (work_pos >= 0) {
+                            hts_pos_t new_pos = scalar_update_alleles(&ra, &new_alleles, &new_n_allele);
+                            if (new_pos >= 0) {
+                                work_pos = new_pos;
                                 free_allele_array(work_alleles, work_n_allele);
                                 work_alleles = new_alleles;
                                 work_n_allele = new_n_allele;
+                            } else {
+                                tag_append(reject_reason, sizeof(reject_reason), "AlleleUpdateFailed");
                             }
                         }
                         scalar_realign_cleanup(&ra);
@@ -2358,6 +2432,10 @@ static duckdb_scalar_function build_liftover_overload(duckdb_logical_type varcha
         duckdb_scalar_function_add_parameter(fn, bool_type);  /* no_left_align */
     duckdb_scalar_function_set_return_type(fn, struct_type);
     duckdb_scalar_function_set_special_handling(fn);
+    /* Volatile: the function reads files, so DuckDB must not evaluate a call
+     * with constant arguments while it plans the query. */
+    duckdb_scalar_function_set_volatile(fn);
+    duckdb_scalar_function_set_init(fn, liftover_init);
     duckdb_scalar_function_set_function(fn, bcftools_liftover_scalar);
     return fn;
 }

@@ -92,6 +92,24 @@ const int *filter_ext_types(filter_t *filter, int *n_ext);
   */
 filter_t *filter_parse(bcf_hdr_t *hdr, const char *str);
 
+/**
+  *  DuckHTS: reads the sample list of a `@file` term in an expression. Same
+  *  contract as hts_readlist(path, 1, n): the non-empty lines of the file, or
+  *  NULL when it cannot be read; the caller frees each string and the array.
+  *  On NULL the reader may write the cause into reason, which the filter
+  *  appends to its "Could not read" error; it leaves reason empty otherwise.
+  */
+typedef char **(*filter_readlist_fn)(void *data, const char *path, int *n,
+                                     char *reason, size_t reason_size);
+
+/**
+  *  DuckHTS: filter_parse() whose `@file` sample lists are read by reader
+  *  with reader_data. filter_parse() and filter_init() have no reader, so an
+  *  expression of theirs with a `@file` term fails to parse.
+  */
+filter_t *filter_parse_with_reader(bcf_hdr_t *hdr, const char *str,
+                                   filter_readlist_fn reader, void *reader_data);
+
 #define FILTER_OK 0
 #define FILTER_ERR_UNKN_TAGS 1
 #define FILTER_ERR_OTHER 2

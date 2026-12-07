@@ -100,7 +100,7 @@ int duckhts_bcf_samples_apply(const duckhts_bcf_samples_t *samples, bcf_hdr_t *h
             strcmp(header->samples[samples->indices[i]], samples->names[i]) != 0) goto changed;
     }
     if (samples->count == samples->original_count) return 1;
-    /* HTSlib 1.24 drops keep_samples when an exclusion list selects zero.
+    /* HTSlib 1.25 drops keep_samples when an exclusion list selects zero.
      * Its explicit NULL selector retains the empty bitmap needed to strip
      * FORMAT in bcf_read and indexed bcf_subset_format. */
     const char *selector = samples->count == 0 ? NULL
@@ -129,18 +129,18 @@ void duckhts_bcf_scan_close(duckhts_bcf_scan_t *scan) {
     memset(scan, 0, sizeof(*scan));
 }
 
-int duckhts_bcf_scan_open(duckhts_bcf_scan_t *scan, const char *path,
-                         const duckhts_bcf_index_t *index, int decompression_threads,
+int duckhts_bcf_scan_open(duckhts_bcf_scan_t *scan, const duckhts_file_access_t *access,
+                         const char *path, const duckhts_bcf_index_t *index, int decompression_threads,
                          duckhts_hts_io_profile_t profile, const char *reader_name,
                          char *error, size_t error_size) {
     const char *name = reader_name ? reader_name : "read_bcf";
     scan->index = index;
-    scan->fp = hts_open(path, "r");
+    scan->fp = duckhts_file_access_open(access, path, profile);
     if (!scan->fp) {
-        snprintf(error, error_size, "%s: failed to open BCF/VCF file: %s", name, path);
+        snprintf(error, error_size, "%s: failed to open BCF/VCF file: %s%s", name, path,
+                 duckhts_file_access_reason(access, path));
         goto fail;
     }
-    duckhts_apply_remote_hts_tuning(scan->fp, path, profile);
     if (decompression_threads > 0 &&
         hts_get_format(scan->fp)->compression != no_compression &&
         hts_set_threads(scan->fp, decompression_threads) < 0) {
@@ -281,7 +281,7 @@ int duckhts_bcf_scan_intervals(duckhts_bcf_scan_t *scan, const duckhts_interval_
         i = j;
     }
     errno = 0;
-    /* On failure HTSlib leaves the list with us; on success the iterator owns it. */
+    /* hts_itr_regions owns the list from here on, also when it fails. */
     if (index->bcf) {
         scan->itr = hts_itr_regions(index->bcf, list, (int)used, NULL, NULL,
                                     hts_itr_multi_bam, bcf_readrec, interval_seek, interval_tell);
@@ -292,7 +292,6 @@ int duckhts_bcf_scan_intervals(duckhts_bcf_scan_t *scan, const duckhts_interval_
         scan->typed_tabix = 1;
     }
     if (!scan->itr) {
-        hts_reglist_free(list, (int)used);
         snprintf(error, error_size, "BCF scan: failed to create typed interval iterator");
         return 0;
     }
@@ -322,6 +321,10 @@ int duckhts_bcf_scan_contig(duckhts_bcf_scan_t *scan, const char *name,
         snprintf(error, error_size, "BCF scan: failed to create iterator for contig %s", name);
         return 0;
     }
+    /* Full-contig tasks include telomeric POS 0 records (end == 0).
+     * HTSlib clamps query starts to zero when choosing index chunks; widen
+     * only the record-overlap check after those chunks have been selected. */
+    scan->itr->beg = -1;
     return 1;
 }
 

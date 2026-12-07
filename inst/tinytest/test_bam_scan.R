@@ -152,3 +152,53 @@ test_bam_full_scan()
 test_bam_row_estimate()
 test_bam_index_without_statistics()
 test_bam_special_region_items()
+
+# SET duckhts_file_system = 'duckdb' reads through the DuckDB file system of
+# the connection; htslib's own file access is the oracle.
+test_bam_duckdb_file_system <- function() {
+  con <- rduckhts_connect()
+  on.exit(dbDisconnect(con, shutdown = TRUE))
+  expect_identical(dbGetQuery(con, "SELECT current_setting('duckhts_file_system') AS v")$v, "htslib")
+  scan <- function(path, region = NULL) {
+    arguments <- dbQuoteString(con, path)
+    if (!is.null(region)) arguments <- paste0(arguments, ", region := ", dbQuoteString(con, region))
+    dbGetQuery(con, sprintf(
+      "SELECT QNAME, FLAG, RNAME, POS, CIGAR, SEQ, QUAL FROM read_bam(%s) ORDER BY ALL", arguments))
+  }
+  bam <- system.file("extdata", "bam_scan_mixed.bam", package = "Rduckhts")
+  cram <- system.file("extdata", "bam_scan_mixed.cram", package = "Rduckhts")
+  expect_true(nzchar(bam) && nzchar(cram))
+  expected <- list(bam = scan(bam), region = scan(bam, "chr1"), cram = scan(cram))
+  expect_equal(nrow(expected$bam), 5L)
+  expect_equal(nrow(expected$region), 2L)
+
+  dbExecute(con, "SET duckhts_file_system = 'duckdb'")
+  expect_equal(scan(bam), expected$bam)
+  expect_equal(scan(bam, "chr1"), expected$region)
+  expect_equal(scan(cram), expected$cram)
+  missing <- file.path(tempdir(), "duckhts_missing.bam")
+  expect_error(scan(missing), 'Cannot open file "[^"]*duckhts_missing\\.bam"')
+
+  dbExecute(con, "SET duckhts_file_system = 'tabix'")
+  expect_error(scan(bam), "duckhts_file_system must be 'htslib' or 'duckdb'", fixed = TRUE)
+}
+
+test_bam_duckdb_file_system()
+
+# duckhts_remote_block_size is checked when read_bam binds.
+test_bam_remote_block_size <- function() {
+  con <- rduckhts_connect()
+  on.exit(dbDisconnect(con, shutdown = TRUE))
+  bam <- system.file("extdata", "bam_scan_mixed.bam", package = "Rduckhts")
+  count <- function() {
+    dbGetQuery(con, sprintf("SELECT count(*) AS n FROM read_bam(%s)", dbQuoteString(con, bam)))$n
+  }
+  expect_equal(dbGetQuery(con, "SELECT current_setting('duckhts_remote_block_size') AS v")$v, 0)
+  dbExecute(con, "SET duckhts_remote_block_size = 4194304")
+  expect_equal(count(), 5)
+  dbExecute(con, "SET duckhts_remote_block_size = 1000")
+  expect_error(count(), "duckhts_remote_block_size must be 0 or between 131072 and 268435456 bytes",
+               fixed = TRUE)
+}
+
+test_bam_remote_block_size()

@@ -85,10 +85,55 @@ test_bam_bed_coverage <- function() {
     pattern = "decompression_threads must be a single whole number"
   )
 
+  # The unimplemented fragment_mode, processing_threads and bed_index_path
+  # arguments were removed from the wrapper and the SQL function.
   expect_error(
     rduckhts_bam_bed_coverage(con, mixed_bam, mixed_bed, fragment_mode = TRUE),
-    pattern = "fragment_mode is not implemented yet"
+    pattern = "unused argument"
   )
+
+  # The BED file is read per execution: a prepared statement sees it rewritten.
+  bed <- tempfile(fileext = ".bed")
+  on.exit(unlink(bed), add = TRUE)
+  writeLines("11\t1000\t1200\tcluster", bed)
+  DBI::dbExecute(con, sprintf(
+    "PREPARE cov AS SELECT count(*) AS n, sum(numreads_post) AS reads FROM duckhts_bam_bed_coverage(%s, %s)",
+    DBI::dbQuoteString(con, mixed_bam), DBI::dbQuoteString(con, bed)))
+  expect_equal(DBI::dbGetQuery(con, "EXECUTE cov")$n, 1)
+  writeLines(c("11\t1000\t1200\tcluster", "11\t20000\t20100\tzero"), bed)
+  rewritten <- DBI::dbGetQuery(con, "EXECUTE cov")
+  expect_equal(rewritten$n, 2)
+  expect_equal(rewritten$reads, 4)
 }
 
 test_bam_bed_coverage()
+
+# The readers of this file through the DuckDB file system of the connection
+# (SET duckhts_file_system = 'duckdb'). htslib's own file access is the oracle:
+# the same relation must have the same row count and row hashes.
+test_bam_bed_coverage_duckdb_file_system <- function() {
+  con <- rduckhts_connect()
+  on.exit(dbDisconnect(con, shutdown = TRUE), add = TRUE)
+  extdata <- function(name) {
+    dbQuoteString(con, system.file("extdata", name, package = "Rduckhts", mustWork = TRUE))
+  }
+  digest <- function(relation) {
+    dbGetQuery(con, sprintf(
+      "SELECT count(*) AS n, sum(hash(t))::VARCHAR AS row_hashes FROM (%s) t", relation))
+  }
+  relations <- c(
+    sprintf("SELECT * FROM duckhts_bam_bed_coverage(%s, %s)", extdata("fixture_mixed.bam"), extdata("fixture_mixed_regions.bed"))
+  )
+  expected <- lapply(relations, digest)
+  for (rows in expected) expect_true(rows$n > 0)
+
+  dbExecute(con, "SET duckhts_file_system = 'duckdb'")
+  for (i in seq_along(relations)) expect_equal(digest(relations[[i]]), expected[[i]])
+  missing <- dbQuoteString(con, file.path(tempdir(), "duckhts_no_such_input"))
+  expect_error(
+    digest(sprintf("SELECT * FROM duckhts_bam_bed_coverage(%s, %s)", missing, extdata("fixture_mixed_regions.bed"))),
+    'Cannot open file "[^"]*duckhts_no_such_input"'
+  )
+}
+
+test_bam_bed_coverage_duckdb_file_system()

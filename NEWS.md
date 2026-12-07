@@ -1,3 +1,151 @@
+# Rduckhts 2.1.0.0.1.2
+
+- On CRAN, seven long-running test files (`test_bcf.R`, `test_mosdepth.R`,
+  `test_count_mixture_lowpass.R`, `test_somalier_find_sites.R`,
+  `test_somalier_extraction.R`, `test_ancestry_contracts.R`,
+  `test_liftover_stress.R`) exit early so the check stays under ten minutes. They
+  run when `NOT_CRAN=true` or `TT_AT_HOME=TRUE`.
+
+# Rduckhts 2.1.0.0.1.1
+
+- With `SET enable_external_access = false` on the connection, the functions that
+  write files (`bgzip`, `bgunzip`, the index builders, `duckhts_mosdepth`,
+  `duckhts_samtools_idxstats`, `genbank_to_fasta`, and `bcftools_score` with
+  `log_path`) fail with an error that names the function instead of writing.
+- `include` and `exclude` expressions of `bcftools_score` follow bcftools 1.25: `!~`
+  tests its pattern, and MAF and MAC count each allele of a multiallelic site.
+  `bcftools_norm_row` and `duckhts_bcftools_norm` follow bcftools 1.25 `norm` for IUPAC
+  reference codes, `<DEL>`/`<DUP>` lengths, single breakends and multiallelic rows with
+  a symbolic ALT.
+- Bundles htslib 1.25. A region query on a CRAM without records works with its index.
+  `rduckhts_roh(site_rule = "bcftools")` classes a single breakend allele (`A.`, `.A`)
+  as BND, not as an indel, when it chooses the record of a listed position, as
+  bcftools 1.25 does.
+- With `SET duckhts_file_system = 'duckdb'`, the search for an index beside the file
+  skips a file under an index name whose content is not that index format, and goes on
+  to the next name.
+- On Windows, a package build whose libdeflate probe fails passes `--without-libdeflate`
+  to the bundled htslib's configure, which ignores `--disable-libdeflate` and checks
+  for libdeflate again on its own.
+- `bcftools_munge_row` and `bcftools_liftover` read no file and build no `.fai` while
+  DuckDB plans a query (`PREPARE`, `EXPLAIN`). SQL that repeats one of these calls to read
+  several fields runs the function once for each written call; call it once in a
+  subquery. `rduckhts_liftover()` and `rduckhts_munge()` go through table macros that call
+  it once for each row.
+- `DBI::dbExecute(con, "SET duckhts_remote_block_size = 4194304")` sets the bytes htslib
+  asks for in each read of a remote file, in every reader; the default, 0, keeps the size
+  DuckHTS chooses.
+- Every reader, and so every `rduckhts_*()` wrapper that reads a file, can read through
+  the DuckDB file system: run `DBI::dbExecute(con, "SET duckhts_file_system = 'duckdb'")`
+  first. DuckDB secrets and file-access settings then apply to the input, its index, a
+  FASTA with its `.fai`, the reference given to an alignment reader, and a `@file` sample
+  list in the `include` or `exclude` of `rduckhts_score()`. The panel of
+  `rduckhts_somalier_bam_counts()` is read under `enable_external_access`,
+  `allowed_directories` and `allowed_paths` only. That route is
+  read-only and does not build a missing index, so `rduckhts_bcftools_norm()`,
+  `rduckhts_munge()` and `rduckhts_liftover()` need the `.fai` beside their FASTA there.
+  Writers and index builders keep htslib's own file access, and `rduckhts_bgzip()` reads
+  local files with the C library, under either setting; the default, `'htslib'`, is
+  unchanged. "File access" under `read_bam` in
+  `system.file("function_catalog", "reference.md", package = "Rduckhts")` states the
+  contract.
+- **The `duckdb` R package 1.5.6 or newer is required** (`Imports: duckdb (>= 1.5.6)`).
+  The bundled extension is built for the stable DuckDB C API v1.5.6, and an older DuckDB
+  refuses to load it. The bundled DuckDB C API headers are the unmodified v1.5.6 ones.
+
+- `rduckhts_functions()$returns` lists the fields and types for twelve STRUCT-returning
+  scalar and aggregate functions, such as `duckhts_fastq_qc` and `sam_flag_bits`. The package
+  tests check each scalar and aggregate return type against the loaded extension.
+- The bundled function reference corrects seven entries against the extension source:
+  `read_bed` track and browser line skipping, `duckhts_roh` ALT selection, the
+  `bcf_index` `min_shift` default, `read_genbank` gene IDs and percent-encoding, the
+  `duckhts_depth_bins` scale, and VariantKey codes for `XT` and `YT`.
+
+- `?duckdb_type_mappings` describes what `duckdb` returns: DATE, TIMESTAMP and TIME
+  columns are double vectors of class `Date`, `POSIXct` and `difftime`, and a MAP column
+  is a list with one key/value data frame per row. The returned mappings are unchanged.
+  `?detect_complex_types`, `?extract_array_element` and `?extract_map_data` use the same
+  description. `?rduckhts_mosdepth` and the bundled `duckhts_mosdepth` catalog entry
+  state that `processing_threads` of 0 or 1 processes contigs sequentially.
+
+- `read_bed`, and so `rduckhts_bed()`, splits each line at its tabs once and parses
+  integer fields in place. Rows, NULLs and errors are unchanged. Integer fields follow
+  `strtoll()` rules for the C locale whatever the locale of the R session.
+
+- The package build reads the DuckDB C API version of the bundled extension from the
+  bundled `duckdb_extension.h`, on Unix and Windows. The previous parse matched a
+  preprocessor guard line and always fell back to a hardcoded `v1.2.0`, so a newer header
+  would have produced an extension that an older DuckDB loads and then cannot serve. The
+  build now stops when the header does not define the version. The stamped version is
+  unchanged.
+
+- The optional GitHub mirror of R-universe package binaries no longer refreshes
+  nightly. Use CRAN or R-universe directly for normal installation; previously
+  mirrored bundles remain available, with manual refreshes only.
+- Region queries on tabix-indexed VCFs no longer scan every sample column to locate each
+  record (backport of htslib d24ed09).
+- The bundled extension reads VCF/BCF sites without parsing genotypes when no FORMAT or
+  sample column is selected, and decodes only the CRAM fields each function uses.
+  `duckhts_mosdepth(use_median = TRUE)` no longer clears 512 KiB of counters per window.
+- `rduckhts_bcftools_score()` with long `regions` or `targets` lists no longer re-parses the
+  list for every variant, and a summary file that cannot be read or loaded now stops with an
+  error instead of scoring with the markers read so far.
+- Read errors in tabix, BED, FASTA/FASTQ and `fasta_nuc` inputs now stop with an error
+  naming the file instead of returning a shorter result, and more error messages name the
+  function and file.
+- `rduckhts_bcf(..., duplicate_names = "suffix")` reads VCF/BCF files whose INFO keys,
+  FORMAT keys or sample names differ only in case (`DP` and `dp`, `s1` and `S1`), which
+  VCF allows and DuckDB column names cannot hold; later names get `__2`, `__3`. The
+  default `"error"` now names both columns.
+- Column-name collision errors from `rduckhts_bam(auxiliary_tags = ...)` and the GFF,
+  GTF and GenBank `attributes` arguments now read "`A` and `B` name the same column
+  (column names ignore case)".
+- The bundled extension fixes crashes, hangs and wrong results found by a review of its
+  C code. Calls that used to end the R session now return an R error: idxstats or bin
+  counts with a stale index, a malformed VariantKey, score files with mismatched DS/AP/GP
+  counts, malformed include/exclude expressions, `fasta_nuc()` on an empty FASTA, and
+  index building with `min_shift` outside 0–30. Among the wrong results now fixed:
+  region strings with thousands separators (`"chr1:1,000-1,500"`), parallel BAM/BCF
+  scans that dropped records at position 0, VariantKey chromosome codes above 31,
+  soft-masking lost in full `read_fasta` scans, contig names from VCF tabix indexes,
+  CSQ numbers parsed from text, BED regions in `rduckhts_bcftools_score()`, and
+  `bcftools_norm` on records mixing `*` with other alleles.
+- Building a cgranges interval index with `duckhts_cgranges_add()` no longer leaks
+  about 94 bytes of memory per interval.
+- `input_quality_encoding = "auto"` now stops with an error when the qualities fit more
+  than one encoding, instead of guessing phred64; pass the encoding explicitly.
+- A failed `overwrite = TRUE` run of bgzip, bgunzip, mosdepth or idxstats keeps the
+  existing output file instead of deleting it.
+- `rduckhts_bam_bed_coverage()` no longer has the `bed_index_path`, `fragment_mode` and
+  `processing_threads` arguments, which did nothing or always failed.
+  `rduckhts_gff()`, `rduckhts_gtf()` and `rduckhts_gff_convert_parquet()` no longer have
+  `header`, `header_names`, `auto_detect` and `column_types`, which the reader ignored.
+- `rduckhts_bam()` and `rduckhts_bam_multi()` accept tag names in `auxiliary_tags`, such as
+  `c("UR", "UB")`, and then return one text column per tag instead of the
+  `AUXILIARY_TAGS` map; a single name is still sent as a list. `TRUE` and `FALSE` keep
+  their meaning. Reading a few tags no longer builds a map for every record.
+- A BAM whose reads sit on one large reference, such as a single-chromosome BAM, now
+  scans on several threads: the bundled extension cuts such a reference into
+  byte-balanced pieces from its index. The records returned do not change.
+- `rduckhts_bam_bin_counts()` and `bam_bin_counts()` in SQL scan when the query executes,
+  not when it is bound. With duckdb 1.5, a SQL `PREPARE` statement executed twice with
+  `EXECUTE` returned the bins the first time and no rows the second; it now returns the
+  same bins each time. Queries that pass the path as a DBI parameter bind again at every
+  `dbBind()` and were not affected. The scan runs on DuckDB's worker threads, so
+  `SET threads` bounds it, instead of up to 16 threads of its own.
+- `rduckhts_bam_bed_coverage()` reads the BED file and alignments when the query executes,
+  so a prepared query sees the files as they are at each execution.
+- `rduckhts_functions()` and the bundled function reference: `regionkey`,
+  `duckhts_ancestry_proportions`, `bcftools_norm_row` and `bcftools_munge_row` no longer
+  show `name := default` arguments, which DuckDB ignores on scalar functions. The
+  `bcftools_munge_row` example now binds. `duckhts_alt_to_list` is listed.
+- The catalog test checks that every function the bundled extension registers is in the
+  catalog, apart from internal helpers.
+- README: "Avoid three common SQL mistakes" shows the errors for an unquoted `end`, a
+  column name passed as a string, and the 0-based half-open interval convention
+  (https://github.com/RGenomicsETL/duckhts/issues/356).
+- A hex sticker in `man/figures/logo.svg` heads the README and the pkgdown site.
+
 # Rduckhts 2.0.2.0.1.1
 
 - `rduckhts_mosdepth()`, `rduckhts_samtools_idxstats()`, `rduckhts_bam_index()`,

@@ -4,6 +4,7 @@
 #include <htslib/faidx.h>
 #include <htslib/hfile.h>
 #include <htslib/hts.h>
+#include <htslib/sam.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -11,7 +12,8 @@
  * public header.  Give direct hFILE consumers a normal file-scope prototype. */
 extern int hfile_set_blksize(hFILE *fp, size_t bufsiz);
 
-/* Remote-I/O tuning policy.
+/* Remote-I/O tuning policy. hts_file_access.c applies it to every file it
+ * opens; the reference cache applies the FASTA part to the handles it keeps.
  *
  * Principle:
  *   - only tune paths that htslib classifies as remote
@@ -145,42 +147,6 @@ static inline int duckhts_remote_hfile_block_size_bytes(duckhts_hts_io_profile_t
 #endif
 }
 
-static inline void duckhts_apply_remote_hts_tuning(htsFile *fp,
-                                                    const char *path,
-                                                    duckhts_hts_io_profile_t profile) {
-    int block_size;
-    int cache_size;
-
-    if (!fp || !duckhts_is_remote_path(path) || profile == DUCKHTS_HTS_IO_PROFILE_METADATA) {
-        return;
-    }
-
-    block_size = duckhts_remote_block_size_bytes(profile);
-    cache_size = duckhts_remote_cache_size_bytes(profile);
-
-    if (block_size > 0) {
-        (void)hts_set_opt(fp, HTS_OPT_BLOCK_SIZE, block_size);
-    }
-    if (cache_size > 0) {
-        (void)hts_set_opt(fp, HTS_OPT_CACHE_SIZE, cache_size);
-    }
-}
-
-static inline void duckhts_apply_remote_hfile_tuning(hFILE *fp,
-                                                      const char *path,
-                                                      duckhts_hts_io_profile_t profile) {
-    int block_size;
-
-    if (!fp || !duckhts_is_remote_path(path) || profile == DUCKHTS_HTS_IO_PROFILE_METADATA) {
-        return;
-    }
-
-    block_size = duckhts_remote_hfile_block_size_bytes(profile);
-    if (block_size > 0) {
-        (void)hfile_set_blksize(fp, (size_t)block_size);
-    }
-}
-
 static inline void duckhts_apply_remote_faidx_tuning(faidx_t *fai,
                                                       const char *path,
                                                       duckhts_hts_io_profile_t profile) {
@@ -194,6 +160,16 @@ static inline void duckhts_apply_remote_faidx_tuning(faidx_t *fai,
     if (cache_size > 0) {
         fai_set_cache_size(fai, cache_size);
     }
+}
+
+/* Restrict CRAM decoding to `fields` (SAM_* bits); other formats are unaffected.
+ * CRAM 1.x reconstructs mate flag bits from the mate data series (htslib
+ * cram/cram_io.c), so those fields are kept for it. Returns hts_set_opt's status. */
+static inline int duckhts_cram_require_fields(htsFile *fp, int fields) {
+    const htsFormat *format = hts_get_format(fp);
+    if (format->format != cram) return 0;
+    if (format->version.major == 1) fields |= SAM_RNEXT | SAM_PNEXT | SAM_TLEN;
+    return hts_set_opt(fp, CRAM_OPT_REQUIRED_FIELDS, fields);
 }
 
 #endif

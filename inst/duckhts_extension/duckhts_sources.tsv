@@ -15,6 +15,7 @@ src/bcf_genotypes.c|bcf_genotypes.c
 src/geno_reader.c|geno_reader.c
 src/region_list.c|region_list.c
 src/bam_reader.c|bam_reader.c
+src/bam_partition.c|bam_partition.c
 src/bam_pileup.c|bam_pileup.c
 src/bgzip.c|bgzip.c
 src/hts_index_builder.c|hts_index_builder.c
@@ -22,6 +23,7 @@ src/liftover_udf.c|liftover_udf.c
 src/bcftools_norm_udf.c|bcftools_norm_udf.c
 src/munge_udf.c|munge_udf.c
 src/reference_cache.c|reference_cache.c
+src/reference_access.c|reference_access.c
 src/seq_reader.c|seq_reader.c
 src/fastq_qc.c|fastq_qc.c
 src/somalier.c|somalier.c
@@ -58,6 +60,7 @@ src/libbigwig_hfile_io.c|libbigwig_hfile_io.c
 src/kmer_udf.c|kmer_udf.c
 src/tabix_reader.c|tabix_reader.c
 src/named_attribute_columns.c|named_attribute_columns.c
+src/column_names.c|column_names.c
 src/vep_parser.c|vep_parser.c
 src/hts_meta_reader.c|hts_meta_reader.c
 src/quality_encoding.c|quality_encoding.c
@@ -78,3 +81,5 @@ third_party/libBigWig/bwRead.c|libBigWig/bwRead.c
 third_party/libBigWig/bwValues.c|libBigWig/bwValues.c
 src/bcftools_filter.c|bcftools_filter.c
 src/wasm_http_hfile.c|wasm_http_hfile.c
+src/duckdb_fs_hfile.c|duckdb_fs_hfile.c
+src/hts_file_access.c|hts_file_access.c

@@ -72,7 +72,8 @@ expect_identical(
     "overwrite",
     "samples",
     "regions_var",
-    "include_file_offset" # opt-in FILE_OFFSET column of read_bcf()
+    "include_file_offset", # opt-in FILE_OFFSET column of read_bcf()
+    "duplicate_names"
   )
 )
 expect_identical(
@@ -148,7 +149,6 @@ expect_identical(
     "bed_path",
     "reference",
     "index_path",
-    "bed_index_path",
     "mapq",
     "min_baseq",
     "min_read_len",
@@ -157,9 +157,7 @@ expect_identical(
     "min_depth",
     "max_depth",
     "decompression_threads",
-    "fragment_mode",
-    "strand_outputs",
-    "processing_threads"
+    "strand_outputs"
   )
 )
 expect_identical(
@@ -249,10 +247,6 @@ expect_identical(
     "path",
     "region",
     "index_path",
-    "header",
-    "header_names",
-    "auto_detect",
-    "column_types",
     "scan_mode",
     "attributes_map",
     "attributes_list",
@@ -270,10 +264,6 @@ expect_identical(
     "path",
     "region",
     "index_path",
-    "header",
-    "header_names",
-    "auto_detect",
-    "column_types",
     "scan_mode",
     "attributes_map",
     "attributes_list",
@@ -414,10 +404,6 @@ expect_identical(
     "columns",
     "region",
     "index_path",
-    "header",
-    "header_names",
-    "auto_detect",
-    "column_types",
     "attributes_map",
     "attributes_list",
     "attributes_pairs",
@@ -590,14 +576,15 @@ expect_equal(
 
 # Catalog kinds and parameters must match the loaded extension. For each entry, at
 # least one registered overload must match the documented signature on its own:
-# scalar and aggregate functions by every documented arity (or variable arguments), native
+# scalar and aggregate functions by every documented arity (or variable arguments) and by
+# return type, native
 # table functions by positional count and exact named options, and macros by every
 # argument name in order.
 local({
   con <- rduckhts_connect()
   on.exit(DBI::dbDisconnect(con, shutdown = TRUE))
   registered <- DBI::dbGetQuery(con, paste(
-    "SELECT function_name, function_type, parameters, varargs",
+    "SELECT function_name, function_type, parameters, varargs, return_type",
     "FROM duckdb_functions()"
   ))
   # Split a signature's top-level arguments, ignoring commas inside brackets or quotes.
@@ -640,6 +627,10 @@ local({
     if (!nrow(found)) next
     documented <- signature_args(entry$signature)
     if (entry$kind %in% c("scalar", "aggregate")) {
+      # DuckDB drops a `name :=` label on a scalar or aggregate argument and binds
+      # the value by position, so `:=` in such a signature documents a default and
+      # an argument order that do not exist.
+      expect_false(any(documented$named), info = paste(entry$name, "documents := arguments"))
       # `[, name]` marks an optional trailing argument: every arity from the
       # required count up to the full count needs its own overload (or varargs).
       optional <- lengths(regmatches(entry$signature,
@@ -650,6 +641,11 @@ local({
       for (arity in arities) {
         expect_true(varargs || arity %in% counts, info = paste(entry$name, "arity", arity))
       }
+      # The documented return type is one of the registered ones. DuckDB quotes
+      # reserved STRUCT field names such as "end"; the catalog may leave them bare.
+      type_text <- function(type) toupper(gsub("[[:space:]\"]+", "", type))
+      expect_true(type_text(entry$returns) %in% type_text(found$return_type),
+                  info = paste(entry$name, "returns", entry$returns))
       next
     }
     matches <- vapply(seq_len(nrow(found)), function(j) {
@@ -664,6 +660,18 @@ local({
     }, logical(1))
     expect_true(any(matches), info = entry$name)
   }
+
+  # The reverse direction: every function that loading DuckHTS adds to a plain
+  # DuckDB connection is in the catalog, unless its name carries one of the two
+  # internal-helper prefixes.
+  plain <- DBI::dbConnect(duckdb::duckdb())
+  on.exit(DBI::dbDisconnect(plain, shutdown = TRUE), add = TRUE)
+  builtin <- DBI::dbGetQuery(plain, "SELECT DISTINCT function_name FROM duckdb_functions()")
+  added <- setdiff(unique(registered$function_name), builtin$function_name)
+  internal <- startsWith(added, "__duckhts_") | startsWith(added, "duckhts__")
+  expect_true(length(added[!internal]) > 0L)
+  expect_identical(sort(setdiff(added[!internal], catalog$name)), character(),
+                   info = "registered by DuckHTS but missing from functions.yaml")
 })
 
 # Test parameter validation - these should fail gracefully without a connection

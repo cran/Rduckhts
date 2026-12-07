@@ -13,7 +13,7 @@ DUCKDB_EXTENSION_EXTERN
 #include <htslib/tbx.h>
 #include <htslib/vcf.h>
 
-#include "include/hts_io_tuning.h"
+#include "include/hts_file_access.h"
 
 typedef enum {
     INDEX_BUILD_BAM,
@@ -158,20 +158,24 @@ static int run_index_build(const index_build_bind_t *bind, char *err, size_t err
     int ret;
 
     if (bind->kind == INDEX_BUILD_BAM) {
-        htsFile *fp = hts_open(bind->path, "r");
+        /* An index builder writes beside its input, so it reads with htslib's
+         * own file access whatever the connection reads with. */
+        htsFile *fp = duckhts_file_access_open(NULL, bind->path, DUCKHTS_HTS_IO_PROFILE_STREAMING);
         if (!fp) {
             snprintf(err, errlen, "%s: failed to open %s", name, bind->path);
             return -1;
         }
-        duckhts_apply_remote_hts_tuning(fp, bind->path, DUCKHTS_HTS_IO_PROFILE_STREAMING);
+        /* duckhts-file-access: allow an index builder writes beside its input */
         ret = sam_index_build4(fp, bind->path, bind->requested_index_path, bind->min_shift,
                                bind->threads);
         hts_close(fp);
     } else if (bind->kind == INDEX_BUILD_BCF) {
+        /* duckhts-file-access: allow an index builder writes beside its input */
         ret = bcf_index_build3(bind->path, bind->requested_index_path, bind->min_shift,
                                bind->threads);
     } else {
         tbx_conf_t conf = bind->tbx_conf;
+        /* duckhts-file-access: allow an index builder writes beside its input */
         ret = tbx_index_build3(bind->path, bind->requested_index_path, bind->min_shift,
                                bind->threads, &conf);
     }
@@ -224,7 +228,24 @@ static void scan_index_build(duckdb_function_info info, duckdb_data_chunk output
     duckdb_data_chunk_set_size(output, 1);
 }
 
+/* Match bcftools index -m: htslib does not validate these shift counts. */
+static int bind_min_shift(duckdb_bind_info info, int *min_shift) {
+    duckdb_value val = duckdb_bind_get_named_parameter(info, "min_shift");
+    int64_t value = *min_shift;
+    if (val && !duckdb_is_null_value(val)) value = duckdb_get_int64(val);
+    if (val) duckdb_destroy_value(&val);
+    if (value < 0 || value > 30) {
+        duckdb_bind_set_error(info, "min_shift must be between 0 and 30");
+        return -1;
+    }
+    *min_shift = (int)value;
+    return 0;
+}
+
 static void bind_bam_index(duckdb_bind_info info) {
+    if (!duckhts_file_access_bind_writer(info, "bam_index")) {
+        return;
+    }
     duckdb_value path_val = duckdb_bind_get_parameter(info, 0);
     char *path = duckdb_get_varchar(path_val);
     char *index_path = NULL;
@@ -244,9 +265,11 @@ static void bind_bam_index(duckdb_bind_info info) {
     if (val && !duckdb_is_null_value(val)) index_path = duckdb_get_varchar(val);
     if (val) duckdb_destroy_value(&val);
 
-    val = duckdb_bind_get_named_parameter(info, "min_shift");
-    if (val && !duckdb_is_null_value(val)) min_shift = (int)duckdb_get_int64(val);
-    if (val) duckdb_destroy_value(&val);
+    if (bind_min_shift(info, &min_shift) != 0) {
+        duckdb_free(path);
+        if (index_path) duckdb_free(index_path);
+        return;
+    }
 
     val = duckdb_bind_get_named_parameter(info, "threads");
     if (val && !duckdb_is_null_value(val)) threads = (int)duckdb_get_int64(val);
@@ -262,6 +285,9 @@ static void bind_bam_index(duckdb_bind_info info) {
 }
 
 static void bind_bcf_index(duckdb_bind_info info) {
+    if (!duckhts_file_access_bind_writer(info, "bcf_index")) {
+        return;
+    }
     duckdb_value path_val = duckdb_bind_get_parameter(info, 0);
     char *path = duckdb_get_varchar(path_val);
     char *index_path = NULL;
@@ -283,9 +309,11 @@ static void bind_bcf_index(duckdb_bind_info info) {
     if (val && !duckdb_is_null_value(val)) index_path = duckdb_get_varchar(val);
     if (val) duckdb_destroy_value(&val);
 
-    val = duckdb_bind_get_named_parameter(info, "min_shift");
-    if (val && !duckdb_is_null_value(val)) min_shift = (int)duckdb_get_int64(val);
-    if (val) duckdb_destroy_value(&val);
+    if (bind_min_shift(info, &min_shift) != 0) {
+        duckdb_free(path);
+        if (index_path) duckdb_free(index_path);
+        return;
+    }
 
     val = duckdb_bind_get_named_parameter(info, "threads");
     if (val && !duckdb_is_null_value(val)) threads = (int)duckdb_get_int64(val);
@@ -321,6 +349,9 @@ static int parse_tbx_preset(const char *preset, tbx_conf_t *conf) {
 }
 
 static void bind_tabix_index(duckdb_bind_info info) {
+    if (!duckhts_file_access_bind_writer(info, "tabix_index")) {
+        return;
+    }
     duckdb_value path_val = duckdb_bind_get_parameter(info, 0);
     char *path = duckdb_get_varchar(path_val);
     char *index_path = NULL;
@@ -378,9 +409,12 @@ static void bind_tabix_index(duckdb_bind_info info) {
     if (val && !duckdb_is_null_value(val)) conf.line_skip = (int32_t)duckdb_get_int64(val);
     if (val) duckdb_destroy_value(&val);
 
-    val = duckdb_bind_get_named_parameter(info, "min_shift");
-    if (val && !duckdb_is_null_value(val)) min_shift = (int)duckdb_get_int64(val);
-    if (val) duckdb_destroy_value(&val);
+    if (bind_min_shift(info, &min_shift) != 0) {
+        duckdb_free(path);
+        if (index_path) duckdb_free(index_path);
+        if (preset) duckdb_free(preset);
+        return;
+    }
 
     val = duckdb_bind_get_named_parameter(info, "threads");
     if (val && !duckdb_is_null_value(val)) threads = (int)duckdb_get_int64(val);
